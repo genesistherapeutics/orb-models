@@ -4,6 +4,7 @@ from copy import deepcopy
 from typing import TYPE_CHECKING, cast, override
 
 import ase
+import numpy as np
 import torch
 
 if TYPE_CHECKING:
@@ -186,6 +187,7 @@ class ForcefieldAtomsAdapter(AbstractAtomsAdapter):
         device: torch.device | str | None = None,
         output_dtype: torch.dtype | None = None,
         graph_construction_dtype: torch.dtype | None = None,
+        omit_one_hot: bool = False,
     ) -> AtomGraphs:
         """Convert a list of ase.Atoms into a single batched AtomGraphs using parallel graph construction.
 
@@ -201,6 +203,7 @@ class ForcefieldAtomsAdapter(AbstractAtomsAdapter):
             device: The device to put the tensors on.
             output_dtype: The dtype to use for all floating point tensors on the AtomGraphs.
             graph_construction_dtype: The dtype to use for floating point tensors in graph construction.
+            omit_one_hot: Skip constructing the [N, 118] one-hot embedding when not used by the model.
         """
         if len(atoms) == 0:
             raise ValueError("atoms list must not be empty")
@@ -227,8 +230,148 @@ class ForcefieldAtomsAdapter(AbstractAtomsAdapter):
         # Resolve device early so all tensors are on the same device
         resolved_device = get_device(device)
 
+        max_neighbors_eff = max_num_neighbors or self.max_num_neighbors
+        assert max_neighbors_eff is not None, "max_num_neighbors must be set"
+        assert self.radius is not None, "radius must be set"
+
+        # Fast path check for standard non-periodic molecular batches
+        can_use_fast_nonpbc = edge_method in (None, "knn_alchemi") and max_neighbors_eff != -1
+        max_n_node = 0
+        total_atoms = 0
+        has_any_charge_spin = False
+        has_all_charge_spin = True
+        has_any_tags = False
+
         for a in atoms:
             self._validate_inputs(a, output_dtype)
+            n_i = len(a)
+            total_atoms += n_i
+            if n_i > max_n_node:
+                max_n_node = n_i
+            if can_use_fast_nonpbc:
+                info = a.info
+                if (
+                    a._pbc.any()
+                    or a.constraints
+                    or "node_features" in info
+                    or "edge_features" in info
+                    or "graph_features" in info
+                    or "node_targets" in info
+                    or "edge_targets" in info
+                    or "graph_targets" in info
+                ):
+                    can_use_fast_nonpbc = False
+                has_cs = "charge" in info or "spin" in info
+                if has_cs:
+                    assert "charge" in info and "spin" in info, (
+                        "Charge and spin must be present together"
+                    )
+                    assert isinstance(info["charge"], float | int), "Charge must be a float or int"
+                    assert isinstance(info["spin"], float | int), "Spin must be a float or int"
+                    has_any_charge_spin = True
+                else:
+                    has_all_charge_spin = False
+                if a.arrays.get("tags") is not None:
+                    has_any_tags = True
+
+        if can_use_fast_nonpbc and max_n_node <= max_neighbors_eff + 1 and total_atoms > 0:
+            if has_any_charge_spin and not has_all_charge_spin:
+                raise ValueError("Either all atoms must have charge and spin, or none of them.")
+
+            n_systems = len(atoms)
+            np_float = np.float64 if output_dtype == torch.float64 else np.float32
+            pos_np = np.concatenate([a.positions for a in atoms], axis=0).astype(
+                np_float, copy=False
+            )
+            num_np = np.concatenate([a.numbers for a in atoms], axis=0).astype(np.int64, copy=False)
+            n_atoms_np = np.fromiter((len(a) for a in atoms), dtype=np.int64, count=n_systems)
+
+            offsets_np = np.zeros(n_systems, dtype=np.int64)
+            offsets_np[1:] = np.cumsum(n_atoms_np[:-1])
+            batch_idx_np = np.repeat(np.arange(n_systems, dtype=np.int64), n_atoms_np)
+            local_idx_np = np.arange(total_atoms, dtype=np.int64) - offsets_np[batch_idx_np]
+
+            positions = torch.from_numpy(pos_np).to(device=resolved_device, dtype=output_dtype)
+            atomic_numbers = torch.from_numpy(num_np).to(device=resolved_device)
+            n_node = torch.from_numpy(n_atoms_np).to(device=resolved_device)
+            offsets = torch.from_numpy(offsets_np).to(device=resolved_device)
+            node_batch_index = torch.from_numpy(batch_idx_np).to(device=resolved_device)
+            local_idx = torch.from_numpy(local_idx_np).to(device=resolved_device)
+
+            pos_graph = (
+                positions
+                if graph_construction_dtype == output_dtype
+                else positions.to(dtype=graph_construction_dtype)
+            )
+            senders, receivers, edge_vectors, batch_num_edges = (
+                graph_feat.batch_compute_nonperiodic_radius_graph(
+                    positions=pos_graph,
+                    n_node=n_node,
+                    node_batch_index=node_batch_index,
+                    offsets=offsets,
+                    local_idx=local_idx,
+                    radius=float(self.radius),
+                    max_n_node=max_n_node,
+                )
+            )
+            if edge_vectors.dtype != output_dtype:
+                edge_vectors = edge_vectors.to(dtype=output_dtype)
+
+            node_feats: dict[str, torch.Tensor] = {
+                "positions": positions,
+                "atomic_numbers": atomic_numbers,
+                "atom_identity": local_idx,
+            }
+            if not omit_one_hot:
+                node_feats["atomic_numbers_embedding"] = torch.nn.functional.one_hot(
+                    atomic_numbers, num_classes=118
+                ).to(dtype=output_dtype)
+
+            edge_feats = {
+                "vectors": edge_vectors,
+                "unit_shifts": positions.new_zeros((senders.shape[0], 3)),
+            }
+            graph_feats: dict[str, torch.Tensor] = {
+                "cell": positions.new_zeros((n_systems, 3, 3)),
+                "pbc": torch.zeros((n_systems, 3), dtype=torch.bool, device=resolved_device),
+            }
+            if has_any_charge_spin:
+                cs_np = np.array(
+                    [[a.info["charge"], a.info["spin"]] for a in atoms], dtype=np_float
+                )
+                cs_t = torch.from_numpy(cs_np).to(device=resolved_device, dtype=output_dtype)
+                graph_feats["total_charge"] = cs_t[:, 0].contiguous()
+                graph_feats["spin_multiplicity"] = cs_t[:, 1].contiguous()
+
+            if has_any_tags:
+                tags = torch.cat([feat_utils.get_ase_tags(a) for a in atoms], dim=0).to(
+                    device=resolved_device, dtype=output_dtype
+                )
+            else:
+                tags = positions.new_zeros((total_atoms,))
+
+            max_num_neighbors_tensor = torch.full_like(n_node, fill_value=max_neighbors_eff)
+            return AtomGraphs(
+                senders=senders,
+                receivers=receivers,
+                n_node=n_node,
+                n_edge=batch_num_edges,
+                node_features=node_feats,
+                edge_features=edge_feats,
+                system_features=graph_feats,
+                node_targets={},
+                edge_targets={},
+                system_targets={},
+                system_id=None,
+                fix_atoms=None,
+                tags=tags,
+                radius=self.radius,
+                max_num_neighbors=max_num_neighbors_tensor,
+                _batch_total_n_node=total_atoms,
+                _node_batch_index=node_batch_index,
+                _all_nonperiodic=True,
+                _max_n_node=max_n_node,
+            )
 
         # Extract per-system data
         all_positions = []
@@ -318,7 +461,7 @@ class ForcefieldAtomsAdapter(AbstractAtomsAdapter):
             "vectors": edge_vectors,
             "unit_shifts": unit_shifts.to(dtype=output_dtype),
         }
-        graph_feats: dict[str, torch.Tensor] = {
+        graph_feats = {
             "cell": cells,
             "pbc": pbcs,
         }
@@ -480,6 +623,67 @@ class ForcefieldAtomsAdapter(AbstractAtomsAdapter):
             radius=self.radius,
             max_num_neighbors=max_num_neighbors_tensor,
         ).to(device=device, dtype=output_dtype)
+
+    def from_precomputed_nonperiodic_gpu(
+        self,
+        *,
+        positions: torch.Tensor,
+        atomic_numbers: torch.Tensor,
+        n_node: torch.Tensor,
+        node_batch_index: torch.Tensor,
+        local_idx: torch.Tensor,
+        senders: torch.Tensor,
+        receivers: torch.Tensor,
+        n_edge: torch.Tensor,
+        total_atoms: int,
+        max_n_node: int,
+        edge_vectors: torch.Tensor | None = None,
+        total_charge: torch.Tensor | None = None,
+        spin_multiplicity: torch.Tensor | None = None,
+    ) -> AtomGraphs:
+        """Construct a non-periodic AtomGraphs directly from pre-transferred GPU tensors."""
+        assert self.radius is not None and self.max_num_neighbors is not None
+        n_systems = n_node.shape[0]
+        if edge_vectors is None:
+            edge_vectors = positions[receivers] - positions[senders]
+        node_feats: dict[str, torch.Tensor] = {
+            "positions": positions,
+            "atomic_numbers": atomic_numbers,
+            "atom_identity": local_idx,
+        }
+        edge_feats = {
+            "vectors": edge_vectors,
+            "unit_shifts": positions.new_zeros((senders.shape[0], 3)),
+        }
+        graph_feats: dict[str, torch.Tensor] = {
+            "cell": positions.new_zeros((n_systems, 3, 3)),
+            "pbc": torch.zeros((n_systems, 3), dtype=torch.bool, device=positions.device),
+        }
+        if total_charge is not None and spin_multiplicity is not None:
+            graph_feats["total_charge"] = total_charge
+            graph_feats["spin_multiplicity"] = spin_multiplicity
+        max_num_neighbors_tensor = torch.full_like(n_node, fill_value=self.max_num_neighbors)
+        return AtomGraphs(
+            senders=senders,
+            receivers=receivers,
+            n_node=n_node,
+            n_edge=n_edge,
+            node_features=node_feats,
+            edge_features=edge_feats,
+            system_features=graph_feats,
+            node_targets={},
+            edge_targets={},
+            system_targets={},
+            system_id=None,
+            fix_atoms=None,
+            tags=None,
+            radius=self.radius,
+            max_num_neighbors=max_num_neighbors_tensor,
+            _batch_total_n_node=total_atoms,
+            _node_batch_index=node_batch_index,
+            _all_nonperiodic=True,
+            _max_n_node=max_n_node,
+        )
 
     def is_compatible_with(self, other: AbstractAtomsAdapter):
         """Check if this AtomsConstructor is compatible with another and print incompatibilities."""

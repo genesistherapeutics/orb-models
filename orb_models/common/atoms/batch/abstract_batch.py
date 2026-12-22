@@ -56,6 +56,8 @@ class AbstractAtomBatch(ABC):
         system_id: torch.Tensor | None,
         fix_atoms: torch.Tensor | None,
         tags: torch.Tensor | None,
+        *,
+        _batch_total_n_node: int | None = None,
     ):
         """Initialize the AbstractAtomBatch instance."""
         self.n_node = n_node
@@ -68,7 +70,9 @@ class AbstractAtomBatch(ABC):
         self.tags = tags
 
         # Total number of nodes in the batch
-        self.batch_total_n_node = n_node.sum().item()
+        self.batch_total_n_node = (
+            int(n_node.sum().item()) if _batch_total_n_node is None else _batch_total_n_node
+        )
 
     @property
     def positions(self):
@@ -222,7 +226,9 @@ class AbstractAtomBatch(ABC):
             else:
                 return x == y
 
-        flat_results = tree.flatten(tree.map_structure(_is_equal, vars(self), vars(other)))
+        flat_results = tree.flatten(
+            tree.map_structure(_is_equal, _public_vars(self), _public_vars(other))
+        )
         return all(flat_results)
 
     def allclose(self: _T, other: _T, rtol=1e-5, atol=1e-8) -> bool:
@@ -260,7 +266,9 @@ class AbstractAtomBatch(ABC):
                 # Fallback for other types (like bool, None)
                 return x == y
 
-        mapped = tree.flatten(tree.map_structure(_is_close, vars(self), vars(other)))
+        mapped = tree.flatten(
+            tree.map_structure(_is_close, _public_vars(self), _public_vars(other))
+        )
         return all(mapped)
 
     def to_dict(self) -> dict[str, Any]:
@@ -275,7 +283,7 @@ class AbstractAtomBatch(ABC):
             dict: A dictionary mapping attribute_name -> tensor/scalar
         """
         ret = {}
-        for key, val in vars(self).items():
+        for key, val in _public_vars(self).items():
             if val is None:
                 continue
             if isinstance(val, dict):
@@ -409,6 +417,11 @@ class AbstractAtomBatch(ABC):
         return volume.squeeze(0) if self.cell.ndim == 2 else volume
 
 
+def _public_vars(batch: AbstractAtomBatch) -> dict[str, Any]:
+    """Return public instance attributes, excluding private ``_`` caches."""
+    return {k: v for k, v in vars(batch).items() if not k.startswith("_")}
+
+
 def map_structure(fn: Callable, batch: AbstractAtomBatch):
     """Apply a function to each element of a nested structure.
 
@@ -417,9 +430,17 @@ def map_structure(fn: Callable, batch: AbstractAtomBatch):
     NamedTuple, but we explictly avoid this because NamedTuples do not support inheritance.
     And we cannot use dataclasses either, since they aren't supported by tree or torch DDP.
     """
-    mapped = tree.map_structure(fn, vars(batch))
+    mapped = tree.map_structure(fn, _public_vars(batch))
     # Only provide properties as arguments to the constructor, if the class accepts them.
     # Other properties must be derived from the constructor arguments.
     constructor_args = inspect.signature(type(batch)).parameters
-    mapped = {k: v for k, v in mapped.items() if k in constructor_args}
-    return type(batch)(**mapped)
+    out_kwargs = {k: v for k, v in mapped.items() if k in constructor_args}
+    if "_batch_total_n_node" in constructor_args:
+        out_kwargs["_batch_total_n_node"] = batch.batch_total_n_node
+    if "_node_batch_index" in constructor_args and "node_batch_index" in mapped:
+        out_kwargs["_node_batch_index"] = mapped["node_batch_index"]
+    if "_all_nonperiodic" in constructor_args:
+        out_kwargs["_all_nonperiodic"] = getattr(batch, "_all_nonperiodic", None)
+    if "_max_n_node" in constructor_args:
+        out_kwargs["_max_n_node"] = getattr(batch, "_max_n_node", None)
+    return type(batch)(**out_kwargs)

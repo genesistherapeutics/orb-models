@@ -121,6 +121,8 @@ class DirectForcefieldRegressor(base.RegressorModelMixin[AtomGraphs]):
         *,
         compute_forces: bool = True,
         compute_stress: bool = True,
+        compute_extra_properties: bool = True,
+        decode: bool = True,
         fp64_energy: bool = True,
     ) -> dict[str, torch.Tensor]:
         """Compute absolute energy and NN-predicted forces/stress.
@@ -136,17 +138,24 @@ class DirectForcefieldRegressor(base.RegressorModelMixin[AtomGraphs]):
                 "interaction_energy"  — energy without reference (B,)
         """
         compute_stress = compute_stress and not self._stress_disabled and self.has_stress
-        out = self.model(batch)
+        out = self.model(batch, decode=decode)
+        edge_lengths = out.pop("_edge_lengths", None)
         node_features = out["node_features"]
         for name, head in self.heads.items():
             if not compute_forces and "forces" in name:
                 continue
             if not compute_stress and "stress" in name:
                 continue
+            if not compute_extra_properties and isinstance(head, ConfidenceHead):
+                continue
             out[name] = head(node_features, batch)
 
         if self.pair_repulsion:
-            out_pair_repulsion = self.pair_repulsion_fn(batch)
+            out_pair_repulsion = self.pair_repulsion_fn(
+                batch,
+                edge_lengths=edge_lengths,
+                compute_gradients=compute_forces or compute_stress,
+            )
             for name in self.heads:
                 if name not in out:
                     continue
@@ -170,6 +179,7 @@ class DirectForcefieldRegressor(base.RegressorModelMixin[AtomGraphs]):
         *,
         compute_forces: bool = True,
         compute_stress: bool = True,
+        compute_extra_properties: bool = True,
         fp64_energy: bool = True,
         **kwargs,
     ) -> dict[str, torch.Tensor]:
@@ -180,6 +190,7 @@ class DirectForcefieldRegressor(base.RegressorModelMixin[AtomGraphs]):
             split: If True, split per-system predictions into a list.
             compute_forces: Include forces in the output.
             compute_stress: Include stress in the output.
+            compute_extra_properties: Include extra heads (e.g. confidence) in the output.
             fp64_energy: Upcast energy to fp64 before adding reference;
                 required to preserve kJ/mol resolution since reference
                 energies can be as high as ~1e4-1e5 eV.
@@ -194,6 +205,8 @@ class DirectForcefieldRegressor(base.RegressorModelMixin[AtomGraphs]):
             batch,
             compute_forces=compute_forces,
             compute_stress=compute_stress,
+            compute_extra_properties=compute_extra_properties,
+            decode=False,
             fp64_energy=fp64_energy,
         )
 

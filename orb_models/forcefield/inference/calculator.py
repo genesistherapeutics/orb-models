@@ -111,8 +111,20 @@ class ORBCalculator(Calculator):
             half_supercell=self.half_supercell,
             device=self.device,  # type: ignore
         )
-        batch = batch.to(self.device)  # type: ignore
-        out = self.model.predict(batch)  # type: ignore
+        target_device = torch.device(self.device)
+        if batch.positions.device != target_device:
+            batch = batch.to(target_device)  # type: ignore
+        need_stress = (properties is None) or ("stress" in properties)
+        extra_props = getattr(self.model, "extra_properties", ())
+        need_extra = (properties is None) or any(p in properties for p in extra_props)
+        if isinstance(self.model, ConservativeForcefieldRegressor):
+            out = self.model.predict(
+                batch,
+                compute_stress=need_stress,
+                compute_extra_properties=need_extra,
+            )
+        else:
+            out = self.model.predict(batch, compute_stress=need_stress)  # type: ignore
         self._update_results(out)
 
     def _update_results(self, out: dict[str, torch.Tensor]):

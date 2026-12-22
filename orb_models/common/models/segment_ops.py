@@ -8,6 +8,8 @@ def aggregate_nodes(
     n_node: torch.Tensor,
     reduction: str = "mean",
     deterministic: bool = False,
+    *,
+    node_batch_index: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Aggregates over a tensor based on graph sizes.
 
@@ -20,16 +22,11 @@ def aggregate_nodes(
         reduction (str, optional): The aggregation operation to use.
         Can be "sum", "mean", or "max". Defaults to "mean".
         deterministic: to use deterministic scatter algorithms.
+        node_batch_index: Optional precomputed 1D segment indices of shape (num_nodes,).
 
     Returns:
         A tensor of shape (num_graphs, feature_dim).
     """
-    # We have removed this check because it causes odd traces
-    # in the CUDA profiler. It is not necessary because the
-    # scatter functions will throw an error if the segment
-    # indices are out of bounds anyway.
-    # assert n_node.sum() == tensor.shape[0]
-
     device = tensor.device
     count = len(n_node)
     if deterministic:
@@ -40,7 +37,16 @@ def aggregate_nodes(
         https://docs.nvidia.com/cuda/cublas/index.html#cublasApi_reproducibility"""
         os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
         torch.use_deterministic_algorithms(True)
-    segments = torch.arange(count, device=device).repeat_interleave(n_node)
+    if (
+        node_batch_index is not None
+        and node_batch_index.device == device
+        and node_batch_index.shape[0] == tensor.shape[0]
+    ):
+        segments = node_batch_index
+    else:
+        segments = torch.arange(count, device=device).repeat_interleave(
+            n_node.to(device=device), output_size=tensor.shape[0]
+        )
     if reduction == "sum":
         return scatter_sum(tensor, segments, dim=0, dim_size=count)
     elif reduction == "mean":
@@ -149,6 +155,20 @@ def scatter_sum(
         torch.Tensor: The output tensor with values scattered and summed.
     """
     assert reduce == "sum"  # for now, TODO
+    norm_dim = dim if dim >= 0 else src.dim() + dim
+    if norm_dim == 0 and index.dim() == 1 and src.is_cuda and not torch.compiler.is_compiling():
+        idx = index if index.dtype in (torch.int64, torch.int32) else index.long()
+        if out is None:
+            size = list(src.size())
+            if dim_size is not None:
+                size[0] = dim_size
+            elif idx.numel() == 0:
+                size[0] = 0
+            else:
+                size[0] = int(idx.max()) + 1
+            out = torch.zeros(size, dtype=src.dtype, device=src.device)
+        return out.index_add_(0, idx, src)
+
     index = _broadcast(index, src, dim)
     if out is None:
         size = list(src.size())

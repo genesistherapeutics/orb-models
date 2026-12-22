@@ -64,6 +64,11 @@ class AtomGraphs(AbstractAtomBatch):
         radius: float,
         max_num_neighbors: torch.Tensor,
         half_supercell: bool = False,  # FTODO (BEN): remove
+        *,
+        _batch_total_n_node: int | None = None,
+        _node_batch_index: torch.Tensor | None = None,
+        _all_nonperiodic: bool | None = None,
+        _max_n_node: int | None = None,
     ):
         """Initialize the AtomGraphs instance."""
         super().__init__(
@@ -75,6 +80,7 @@ class AtomGraphs(AbstractAtomBatch):
             system_id=system_id,
             fix_atoms=fix_atoms,
             tags=tags,
+            _batch_total_n_node=_batch_total_n_node,
         )
         self.senders = senders
         self.receivers = receivers
@@ -84,12 +90,27 @@ class AtomGraphs(AbstractAtomBatch):
         self.radius = radius
         self.max_num_neighbors = max_num_neighbors
         self.half_supercell = half_supercell
+        self._all_nonperiodic = _all_nonperiodic
+        self._max_n_node = _max_n_node
+        self._n_node_id = id(self.n_node)
 
         # Create an index from n_node, so we can use it instead of
         # repeat_interleave, e.g. tensor[node_batch_index] instead of tensor.repeat_interleave(n_node)
-        self.node_batch_index = torch.arange(
-            self.n_node.shape[0], dtype=torch.int64, device=self.n_node.device
-        ).repeat_interleave(self.n_node)
+        if _node_batch_index is not None:
+            self.node_batch_index = _node_batch_index
+        else:
+            self.node_batch_index = torch.arange(
+                self.n_node.shape[0], dtype=torch.int64, device=self.n_node.device
+            ).repeat_interleave(self.n_node, output_size=self.batch_total_n_node)
+
+    def get_node_batch_index(self) -> torch.Tensor:
+        """Return per-node graph indices, rebuilding if ``n_node`` was reassigned."""
+        if getattr(self, "_n_node_id", None) != id(self.n_node):
+            self.node_batch_index = torch.arange(
+                self.n_node.shape[0], dtype=torch.int64, device=self.n_node.device
+            ).repeat_interleave(self.n_node)
+            self._n_node_id = id(self.n_node)
+        return self.node_batch_index
 
     def split(self: _T, clone=True) -> list["AtomGraphs"]:
         """Splits batched AtomGraphs into constituent system AtomGraphs.
@@ -223,13 +244,15 @@ class AtomGraphs(AbstractAtomBatch):
         )
 
     def _get_per_node_graph_indices(self):
-        """Get the graph index for each node in the system.
-
-        TODO: we could cache these indices.
-        """
+        """Get the graph index for each node in the system."""
         positions = self.node_features["positions"]
-        graph_indices = torch.zeros(len(positions), device=positions.device, dtype=torch.int)
-        cumsums = torch.cumsum(self.n_node, dim=0)
+        if self.node_batch_index.shape[0] == positions.shape[0] and (
+            self.node_batch_index.device == positions.device
+        ):
+            return self.node_batch_index
+        n_node = self.n_node.to(device=positions.device)
+        graph_indices = torch.zeros(len(positions), device=positions.device, dtype=torch.long)
+        cumsums = torch.cumsum(n_node, dim=0)
         graph_indices[:] = torch.searchsorted(
             cumsums,
             torch.arange(len(positions), device=positions.device),
@@ -238,12 +261,10 @@ class AtomGraphs(AbstractAtomBatch):
         return graph_indices  # (natoms,)
 
     def _get_per_edge_graph_indices(self):
-        """Get the graph index for each edge in the system.
-
-        TODO: we could cache these indices, like senders & receivers.
-        """
+        """Get the graph index for each edge in the system."""
+        n_edge = self.n_edge.to(device=self.senders.device)
         graph_indices = torch.zeros_like(self.senders)  # (nedges,)
-        cumsums = torch.cumsum(self.n_edge, dim=0)  # (ngraphs,)
+        cumsums = torch.cumsum(n_edge, dim=0)  # (ngraphs,)
         graph_indices[:] = torch.searchsorted(
             cumsums,
             torch.arange(len(self.senders), device=self.senders.device),
@@ -267,16 +288,31 @@ class AtomGraphs(AbstractAtomBatch):
         """
         positions = self.node_features["positions"]  # (natoms, 3)
         positions.requires_grad_(True)
-        unit_shifts = self.edge_features["unit_shifts"].unsqueeze(1)  # (nedges, 1, 3)
         cell = self.system_features.get("cell") if self.system_features else None  # (ngraphs, 3, 3)
         if cell is None:
             raise ValueError(
                 "Cell must be present in system_features for differentiable edge vectors."
             )
 
+        if not use_stress_displacement and not use_rotation and self._all_nonperiodic is True:
+            vectors = positions[self.receivers] - positions[self.senders]
+            return DifferentiableGeometry(
+                stress_displacement=None,
+                rotation_generator=None,
+                edge_vectors=vectors,
+                strained_positions=positions,
+                strained_cell=cell,
+            )
+
+        per_node_graph_indices = (
+            self._get_per_node_graph_indices()
+            if (use_stress_displacement or use_rotation)
+            else None
+        )
+
         stress_displacement = None
         if use_stress_displacement:
-            per_node_graph_indices = self._get_per_node_graph_indices()
+            assert per_node_graph_indices is not None
             positions, cell, stress_displacement = create_and_apply_stress_displacement(
                 positions, cell, per_node_graph_indices
             )
@@ -287,7 +323,7 @@ class AtomGraphs(AbstractAtomBatch):
 
         equigrad_generator = None
         if use_rotation:
-            per_node_graph_indices = self._get_per_node_graph_indices()
+            assert per_node_graph_indices is not None
             equigrad_generator = torch.zeros_like(cell, requires_grad=True)
             rotation = orb_models.common.atoms.featurization.rotation_from_generator(
                 equigrad_generator,
@@ -298,11 +334,14 @@ class AtomGraphs(AbstractAtomBatch):
             ).squeeze(1)
             cell = torch.bmm(cell, rotation)
 
-        per_edge_graph_indices = self._get_per_edge_graph_indices()
-        cells_repeat = cell[per_edge_graph_indices]  # (nedges, 3, 3)
-
-        shifts = torch.bmm(unit_shifts, cells_repeat).squeeze(1)  # (nedges, 3)
-        vectors = positions[self.receivers] - positions[self.senders] + shifts
+        if self._all_nonperiodic is True:
+            vectors = positions[self.receivers] - positions[self.senders]
+        else:
+            unit_shifts = self.edge_features["unit_shifts"].unsqueeze(1)  # (nedges, 1, 3)
+            per_edge_graph_indices = self._get_per_edge_graph_indices()
+            cells_repeat = cell[per_edge_graph_indices]  # (nedges, 3, 3)
+            shifts = torch.bmm(unit_shifts, cells_repeat).squeeze(1)  # (nedges, 3)
+            vectors = positions[self.receivers] - positions[self.senders] + shifts
 
         return DifferentiableGeometry(
             stress_displacement=stress_displacement,

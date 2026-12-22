@@ -62,7 +62,13 @@ class LinearReferenceEnergy(torch.nn.Module):
         if not trainable:
             self.linear.weight.requires_grad = False
 
-    def forward(self, atom_types: torch.Tensor, n_node: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        atom_types: torch.Tensor,
+        n_node: torch.Tensor,
+        *,
+        node_batch_index: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         """Forward pass of the LinearReferenceEnergy.
 
         Args:
@@ -71,13 +77,13 @@ class LinearReferenceEnergy(torch.nn.Module):
         Returns:
             A tensor of shape (n_graphs,) containing the reference energy.
         """
-        # NOTE: we explictly make the one-hot tensor here to avoid the
-        # alternative k-hot embedding used atom type diffusion models.
-        one_hot_atomic = torch.nn.functional.one_hot(atom_types, num_classes=118).to(
-            self.linear.weight.dtype
+        per_atom_ref = self.linear.weight.reshape(-1)[atom_types]
+        return segment_ops.aggregate_nodes(
+            per_atom_ref,
+            n_node,
+            reduction="sum",
+            node_batch_index=node_batch_index,
         )
-        reduced = segment_ops.aggregate_nodes(one_hot_atomic, n_node, reduction="sum")
-        return self.linear(reduced).squeeze(-1)
 
 
 class EnergyHead(ForcefieldHead):
@@ -152,7 +158,10 @@ class EnergyHead(ForcefieldHead):
     def forward(self, node_features: torch.Tensor, batch: AtomGraphs) -> torch.Tensor:
         """Return interaction energy in physical units."""
         aggregated = segment_ops.aggregate_nodes(
-            node_features, batch.n_node, reduction=self.node_aggregation
+            node_features,
+            batch.n_node,
+            reduction=self.node_aggregation,
+            node_batch_index=batch.node_batch_index,
         )
         mlp_out = self.mlp(aggregated).squeeze(-1)
         return self._denormalize(mlp_out, batch)
@@ -169,7 +178,9 @@ class EnergyHead(ForcefieldHead):
         kJ/mol resolution, so `fp64=True` is the default and is required if the absolute value needs to be accurate
         to sub-eV. `fp64=False` returns the sum in the input dtype and corresponds to the old behaviour.
         """
-        ref = self.reference(batch.atomic_numbers, batch.n_node)
+        ref = self.reference(
+            batch.atomic_numbers, batch.n_node, node_batch_index=batch.node_batch_index
+        )
         if fp64:
             return interaction_energy.double() + ref.double()
         return interaction_energy + ref.to(interaction_energy.dtype)
@@ -404,6 +415,7 @@ class StressHead(ForcefieldHead):
             node_features,
             batch.n_node,
             reduction=self.node_aggregation,
+            node_batch_index=batch.node_batch_index,
         )
         mlp_out = self.mlp(aggregated)
         return self._denormalize(mlp_out)
@@ -692,7 +704,10 @@ class ChargeConditionedEnergyHead(EnergyHead):
         per_atom_mlp = self.mlp(features).squeeze(-1)
         per_atom_interaction_energy = self.normalizer.inverse(per_atom_mlp)
         return segment_ops.aggregate_nodes(
-            per_atom_interaction_energy, batch.n_node, reduction="sum"
+            per_atom_interaction_energy,
+            batch.n_node,
+            reduction="sum",
+            node_batch_index=batch.node_batch_index,
         )
 
     def predict(  # type: ignore[override]
@@ -750,17 +765,18 @@ class LatentChargeHead(torch.nn.Module):
         charges = self.mlp(node_features)
 
         if self.enforce_total_charge:
-            # Center charges to zero mean per system.
-            mean_charges = segment_ops.aggregate_nodes(charges, batch.n_node, reduction="mean")
-            charges = charges - mean_charges.repeat_interleave(batch.n_node, dim=0)
-
-            # If total_charge is available, shift charges to match it
+            idx = batch.node_batch_index.to(device=charges.device)
+            mean_charges = segment_ops.aggregate_nodes(
+                charges, batch.n_node, reduction="mean", node_batch_index=idx
+            )
             if batch.system_features is not None and "total_charge" in batch.system_features:
                 total_charge = batch.system_features["total_charge"].to(dtype=charges.dtype)
-                charge_shift = total_charge / batch.n_node.to(dtype=charges.dtype)
-                charges = charges + charge_shift.unsqueeze(-1).repeat_interleave(
-                    batch.n_node, dim=0
-                )
+                charge_shift = (total_charge / batch.n_node.to(dtype=charges.dtype)).unsqueeze(
+                    -1
+                ) - mean_charges
+                charges = charges + charge_shift[idx]
+            else:
+                charges = charges - mean_charges[idx]
 
         charges = charges * self.charge_scale
 
@@ -806,15 +822,18 @@ class LatentSpinHead(torch.nn.Module):
         spins = self.mlp(node_features)
 
         if self.enforce_spin_constraint:
-            # Center spins to zero mean per system.
-            mean_spins = segment_ops.aggregate_nodes(spins, batch.n_node, reduction="mean")
-            spins = spins - mean_spins.repeat_interleave(batch.n_node, dim=0)
-
-            # Shift spins so they sum to 2S = spin_multiplicity - 1 per system
+            idx = batch.node_batch_index.to(device=spins.device)
+            mean_spins = segment_ops.aggregate_nodes(
+                spins, batch.n_node, reduction="mean", node_batch_index=idx
+            )
             if batch.system_features is not None and "spin_multiplicity" in batch.system_features:
                 spin_multiplicity = batch.system_features["spin_multiplicity"].to(dtype=spins.dtype)
                 total_spin = spin_multiplicity - 1  # 2S = multiplicity - 1
-                spin_shift = total_spin / batch.n_node.to(dtype=spins.dtype)
-                spins = spins + spin_shift.unsqueeze(-1).repeat_interleave(batch.n_node, dim=0)
+                spin_shift = (total_spin / batch.n_node.to(dtype=spins.dtype)).unsqueeze(
+                    -1
+                ) - mean_spins
+                spins = spins + spin_shift[idx]
+            else:
+                spins = spins - mean_spins[idx]
 
         return spins

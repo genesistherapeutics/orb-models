@@ -176,33 +176,57 @@ def _compute_net_torque(
 def compute_gradient_forces_and_stress(
     energy: torch.Tensor,
     positions: torch.Tensor,
-    displacement: torch.Tensor,
-    generator: torch.Tensor,
+    displacement: torch.Tensor | None,
+    generator: torch.Tensor | None,
     cell: torch.Tensor,
     training: bool = True,
     compute_stress: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     """Compute forces and stress from energy using autograd."""
     positions.grad = None
-    displacement.grad = None
-    generator.grad = None
+    if displacement is not None:
+        displacement.grad = None
+    if generator is not None:
+        generator.grad = None
 
-    inputs = [positions, displacement, generator]
+    if displacement is None and generator is None:
+        (forces,) = torch.autograd.grad(
+            outputs=[energy.sum()],
+            inputs=[positions],
+            retain_graph=training,
+            create_graph=training,
+            allow_unused=True,
+        )
+        if forces is None:
+            raise ValueError(
+                "Forces are None. The computational graph between energy and "
+                "positions has been broken. Make sure the positions tensor has "
+                "not been replaced since calling compute_differentiable_edge_vectors()"
+            )
+        return -forces, None, None
+
+    inputs: list[torch.Tensor] = [positions]
+    if displacement is not None:
+        inputs.append(displacement)
+    if generator is not None:
+        inputs.append(generator)
+
     grads = torch.autograd.grad(
-        outputs=[energy],  # (n_graphs,)
-        inputs=inputs,  # (n_nodes, 3)
-        grad_outputs=[torch.ones_like(energy)],
-        retain_graph=training,  # Make sure the graph is not destroyed during training
-        create_graph=training,  # Create graph for second derivative
+        outputs=[energy.sum()],
+        inputs=inputs,
+        retain_graph=training,
+        create_graph=training,
         allow_unused=True,
     )
     forces = grads[0]
-    # neg_virials = dE/dε (the negative of the Clausius/MD-textbook virial
-    # W = −Σᵢ rᵢ · Fᵢ = +Σᵢ rᵢ · ∂E/∂rᵢ = +dE/dε; so `neg_virials = -W`).
-    # We keep this sign because stress = dE/dε / V (elasticity / ASE Voigt
-    # convention, tensile positive).
-    neg_virials = grads[1]
-    rotational_grad = grads[2]
+    idx = 1
+    neg_virials = None
+    if displacement is not None:
+        neg_virials = grads[idx]
+        idx += 1
+    rotational_grad = None
+    if generator is not None:
+        rotational_grad = grads[idx]
 
     if forces is None:
         raise ValueError(
@@ -210,25 +234,29 @@ def compute_gradient_forces_and_stress(
             "positions has been broken. Make sure the positions tensor has "
             "not been replaced since calling compute_differentiable_edge_vectors()"
         )
-    if neg_virials is None:
+    if displacement is not None and neg_virials is None:
         raise ValueError(
             "neg_virials are None. The computational graph between energy and "
             "displacement has been broken. Make sure the displacement tensor has "
             "not been replaced since calling compute_differentiable_edge_vectors()"
         )
-    if rotational_grad is None:
+    if generator is not None and rotational_grad is None:
         raise ValueError(
             "rotational gradients are None. The computational graph between energy and "
             "rotation generator has been broken. Make sure the generator tensor has "
             "not been replaced since calling compute_differentiable_edge_vectors()"
         )
 
-    voigt_stress = (
-        stress_from_neg_virials(neg_virials, cell)
-        if compute_stress
-        else displacement.new_zeros(displacement.shape[0], 6)
-    )
-    return -1 * forces, voigt_stress, rotational_grad
+    if displacement is not None:
+        assert neg_virials is not None
+        voigt_stress = (
+            stress_from_neg_virials(neg_virials, cell)
+            if compute_stress
+            else displacement.new_zeros(displacement.shape[0], 6)
+        )
+    else:
+        voigt_stress = None
+    return -forces, voigt_stress, rotational_grad
 
 
 def stress_from_neg_virials(neg_virials: torch.Tensor, cell: torch.Tensor) -> torch.Tensor:

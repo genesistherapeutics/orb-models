@@ -12,9 +12,19 @@ from torch import nn
 from orb_models.common.atoms.batch.abstract_batch import AbstractAtomBatch
 from orb_models.common.atoms.batch.graph_batch import AtomGraphs
 from orb_models.common.models import base, segment_ops
-from orb_models.common.models.angular import UnitVector
+from orb_models.common.models.angular import SphericalHarmonics, UnitVector
 from orb_models.common.models.embedding import AtomEmbedding, AtomEmbeddingBag
-from orb_models.common.models.nn_util import build_mlp, get_cutoff, mlp_and_layer_norm
+from orb_models.common.models.fast_ops import (
+    gated_dual_scatter_cat,
+    try_fused_edge_mlp,
+    try_fused_mlp_and_norm,
+)
+from orb_models.common.models.nn_util import (
+    ChargeSpinConditioner,
+    build_mlp,
+    get_cutoff,
+    mlp_and_layer_norm,
+)
 
 ConditioningType = Literal["additive", "concatenative", "none"]
 
@@ -87,8 +97,12 @@ class Encoder(nn.Module):
         Returns:
             Tuple of (encoded_nodes, encoded_edges)
         """
-        encoded_nodes = self._node_fn(node_features)
-        encoded_edges = self._edge_fn(edge_features)
+        encoded_nodes = try_fused_mlp_and_norm(self._node_fn, node_features, training=self.training)
+        if encoded_nodes is None:
+            encoded_nodes = self._node_fn(node_features)
+        encoded_edges = try_fused_mlp_and_norm(self._edge_fn, edge_features, training=self.training)
+        if encoded_edges is None:
+            encoded_edges = self._edge_fn(edge_features)
         return encoded_nodes, encoded_edges
 
 
@@ -180,6 +194,66 @@ class AttentionInteractionNetwork(nn.Module):
         """The type of conditioning used by the interaction network."""
         return self._node_cond, self._edge_cond
 
+    def _combined_attn_logits(self, edges: torch.Tensor) -> torch.Tensor:
+        """Compute [receive_logit, send_logit] in a single Linear projection."""
+        wr, br = self._receive_attn.weight, self._receive_attn.bias
+        ws, bs = self._send_attn.weight, self._send_attn.bias
+        if wr.requires_grad or ws.requires_grad or (br is not None and br.requires_grad):
+            w_both = torch.cat([wr, ws], dim=0)
+            b_both = torch.cat([br, bs], dim=0) if (br is not None and bs is not None) else None
+            return F.linear(edges, w_both, b_both)
+
+        key = (wr.data_ptr(), wr._version, ws.data_ptr(), ws._version, wr.dtype, wr.device)
+        cached = self.__dict__.get("_fast_attn_wb")
+        if cached is None or cached[0] != key:
+            w_both = torch.cat([wr, ws], dim=0).contiguous()
+            b_both = (
+                torch.cat([br, bs], dim=0).contiguous()
+                if (br is not None and bs is not None)
+                else None
+            )
+            cached = (key, (w_both, b_both))
+            self.__dict__["_fast_attn_wb"] = cached
+        w_both, b_both = cached[1]
+        return F.linear(edges, w_both, b_both)
+
+    def _algebraic_edge_mlp(
+        self,
+        edges: torch.Tensor,
+        nodes: torch.Tensor,
+        senders: torch.Tensor,
+        receivers: torch.Tensor,
+    ) -> torch.Tensor:
+        """Run _edge_mlp using node-first projection when applicable."""
+        updated = try_fused_edge_mlp(
+            self._edge_mlp, edges, nodes, senders, receivers, training=self.training
+        )
+        if updated is not None:
+            return updated
+
+        mlp = self._edge_mlp[0]
+        d_edge = edges.shape[1]
+        if (
+            type(mlp) is nn.Sequential
+            and len(mlp) >= 2
+            and isinstance(mlp[0], nn.Linear)
+            and nodes.shape[1] == d_edge
+            and mlp[0].weight.shape[1] == 3 * d_edge
+        ):
+            w0 = mlp[0].weight
+            b0 = mlp[0].bias
+            h_edge = F.linear(edges, w0[:, :d_edge], b0)
+            w_sr = torch.cat([w0[:, d_edge : 2 * d_edge], w0[:, 2 * d_edge :]], dim=0)
+            node_sr = F.linear(nodes, w_sr)
+            h_dim = w0.shape[0]
+            h = h_edge + node_sr[senders, :h_dim] + node_sr[receivers, h_dim:]
+            for sub in list(mlp.children())[1:]:
+                h = sub(h)
+            return self._edge_mlp[1](h)
+
+        edge_features = torch.cat([edges, nodes[senders], nodes[receivers]], dim=1)
+        return self._edge_mlp(edge_features)
+
     def forward(
         self,
         nodes: torch.Tensor,
@@ -189,6 +263,7 @@ class AttentionInteractionNetwork(nn.Module):
         cutoff: torch.Tensor,
         cond_nodes: torch.Tensor | None = None,
         cond_edges: torch.Tensor | None = None,
+        node_batch_index: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run interaction network forward pass.
 
@@ -198,18 +273,22 @@ class AttentionInteractionNetwork(nn.Module):
             senders: Sender node indices [num_edges]
             receivers: Receiver node indices [num_edges]
             cutoff: Edge cutoff values [num_edges, 1]
-            cond_nodes: Optional conditioning for nodes
+            cond_nodes: Optional conditioning for nodes ([num_nodes, D] or [num_systems, D])
             cond_edges: Optional conditioning for edges
+            node_batch_index: Optional node-to-system index when cond_nodes is system-level
 
         Returns:
             Tuple of (updated_nodes, updated_edges)
         """
-        # Condition on nodes
-        if self._node_cond == "additive":
-            if cond_nodes is not None:
-                nodes = nodes + self._cond_node_proj(cond_nodes)
-        elif self._node_cond == "concatenative" and cond_nodes is not None:
-            nodes = torch.cat([nodes, self._cond_node_proj(cond_nodes)], dim=-1)
+        # Condition on nodes (project at system level first if cond_nodes is [B, D])
+        if cond_nodes is not None and self._node_cond != "none":
+            proj_cond = self._cond_node_proj(cond_nodes)
+            if proj_cond.shape[0] != nodes.shape[0] and node_batch_index is not None:
+                proj_cond = proj_cond[node_batch_index]
+            if self._node_cond == "additive":
+                nodes = nodes + proj_cond
+            elif self._node_cond == "concatenative":
+                nodes = torch.cat([nodes, proj_cond], dim=-1)
 
         # Condition on edges
         if self._edge_cond == "additive":
@@ -218,42 +297,52 @@ class AttentionInteractionNetwork(nn.Module):
         elif self._edge_cond == "concatenative" and cond_edges is not None:
             edges = torch.cat([edges, self._cond_edge_proj(cond_edges)], dim=-1)
 
+        cutoff_2d = cutoff.unsqueeze(-1) if cutoff.dim() == 1 else cutoff
+
         if self._attention_gate == "softmax":
             num_segments = nodes.shape[0]
             receive_attn = segment_ops.segment_softmax(
                 self._receive_attn(edges),
                 receivers,
                 num_segments,
-                weights=cutoff if self._distance_cutoff else None,
+                weights=cutoff_2d if self._distance_cutoff else None,
             )
             send_attn = segment_ops.segment_softmax(
                 self._send_attn(edges),
                 senders,
                 num_segments,
-                weights=cutoff if self._distance_cutoff else None,
+                weights=cutoff_2d if self._distance_cutoff else None,
             )
+            if self._distance_cutoff:
+                receive_attn = receive_attn * cutoff_2d
+                send_attn = send_attn * cutoff_2d
+
+            updated_edges = self._algebraic_edge_mlp(edges, nodes, senders, receivers)
+            sent_attributes = segment_ops.segment_sum(
+                updated_edges * send_attn, senders, nodes.shape[0]
+            )
+            received_attributes = segment_ops.segment_sum(
+                updated_edges * receive_attn, receivers, nodes.shape[0]
+            )
+            node_features = torch.cat([nodes, received_attributes, sent_attributes], dim=1)
         else:
-            receive_attn = F.sigmoid(self._receive_attn(edges))
-            send_attn = F.sigmoid(self._send_attn(edges))
+            attn_logits = self._combined_attn_logits(edges)
+            updated_edges = self._algebraic_edge_mlp(edges, nodes, senders, receivers)
+            node_features = gated_dual_scatter_cat(
+                nodes,
+                updated_edges,
+                attn_logits,
+                cutoff_2d if self._distance_cutoff else None,
+                senders,
+                receivers,
+                training=self.training,
+            )
 
-        if self._distance_cutoff:
-            receive_attn = receive_attn * cutoff
-            send_attn = send_attn * cutoff
-
-        sent_attributes = nodes[senders]
-        received_attributes = nodes[receivers]
-        edge_features = torch.cat([edges, sent_attributes, received_attributes], dim=1)
-        updated_edges = self._edge_mlp(edge_features)
-
-        sent_attributes = segment_ops.segment_sum(
-            updated_edges * send_attn, senders, nodes.shape[0]
+        updated_nodes = try_fused_mlp_and_norm(
+            self._node_mlp, node_features, training=self.training
         )
-        received_attributes = segment_ops.segment_sum(
-            updated_edges * receive_attn, receivers, nodes.shape[0]
-        )
-
-        node_features = torch.cat([nodes, received_attributes, sent_attributes], dim=1)
-        updated_nodes = self._node_mlp(node_features)
+        if updated_nodes is None:
+            updated_nodes = self._node_mlp(node_features)
 
         # Remove the conditioning features, if using concatenation
         if self._node_cond == "concatenative":
@@ -473,20 +562,35 @@ class MoleculeGNS(base.ModelMixin):
             activation=activation,
         )
 
-    def forward(self, batch: AtomGraphs) -> dict[str, torch.Tensor]:
+    def forward(self, batch: AtomGraphs, *, decode: bool = True) -> dict[str, torch.Tensor]:
         """Encode a graph using molecular GNS.
 
         Args:
             batch: Input molecular graph
+            decode: Whether to run the direct position/noise decoder MLP.
 
         Returns:
-            Dictionary containing node_features, edge_features, and predictions
+            Dictionary containing node_features, edge_features, and (when decode=True) pred.
         """
+        vectors = batch.edge_features["vectors"]
+        lengths = vectors.norm(dim=1)
+        cutoff = get_cutoff(lengths)
+
         # Featurize inputs
-        edge_features = self.featurize_edges(batch)
+        edge_features = self.featurize_edges(batch, lengths=lengths, cutoff=cutoff)
         node_features = self.featurize_nodes(batch)
+        node_batch_index = None
         if self.conditioner is not None:
-            cond_nodes, cond_edges = self.conditioner(batch)
+            if (
+                isinstance(self.conditioner, ChargeSpinConditioner)
+                and self.conditioner.emits_node_embs
+                and not self.conditioner.emits_edge_embs
+            ):
+                cond_nodes = self.conditioner.forward_system(batch)
+                cond_edges = None
+                node_batch_index = batch.node_batch_index.to(device=node_features.device)
+            else:
+                cond_nodes, cond_edges = self.conditioner(batch)
         else:
             cond_nodes, cond_edges = None, None
 
@@ -494,7 +598,6 @@ class MoleculeGNS(base.ModelMixin):
         nodes, edges = self._encoder(node_features, edge_features)
 
         # Process through interaction networks
-        cutoff = get_cutoff(batch.edge_features["vectors"].norm(dim=-1))
         for gnn in self.gnn_stacks:
             nodes, edges = gnn(
                 nodes,
@@ -504,16 +607,17 @@ class MoleculeGNS(base.ModelMixin):
                 cutoff,
                 cond_nodes=cond_nodes,
                 cond_edges=cond_edges,
+                node_batch_index=node_batch_index,
             )
 
-        # Decode
-        pred = self._decoder(nodes)
-
-        return {
+        out: dict[str, torch.Tensor] = {
             "node_features": nodes,
             "edge_features": edges,
-            "pred": pred,
+            "_edge_lengths": lengths,
         }
+        if decode:
+            out["pred"] = self._decoder(nodes)
+        return out
 
     def featurize_nodes(self, batch: AtomGraphs) -> torch.Tensor:
         """Featurize the nodes of a graph."""
@@ -525,20 +629,37 @@ class MoleculeGNS(base.ModelMixin):
 
         # Exclusion of 'feat' is for backward compatibility with old code
         feature_names = [k for k in self.node_feature_names if k != "feat"]
+        if not feature_names:
+            return atomic_embedding
         return torch.cat(
             [atomic_embedding, *[batch.node_features[k] for k in feature_names]], dim=-1
         )
 
-    def featurize_edges(self, batch: AtomGraphs) -> torch.Tensor:
+    def featurize_edges(
+        self,
+        batch: AtomGraphs,
+        *,
+        lengths: torch.Tensor | None = None,
+        cutoff: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         """Featurize the edges of a graph."""
         vectors = batch.edge_features["vectors"]
-        lengths = vectors.norm(dim=1)
+        if lengths is None:
+            lengths = vectors.norm(dim=1)
 
-        angular_embedding = self.angular_transform(vectors)  # (nedges, x)
+        if (
+            isinstance(self.angular_transform, SphericalHarmonics)
+            and self.angular_transform.normalize
+        ):
+            r_hat = vectors / lengths.clamp_min(1e-12).unsqueeze(1)
+            angular_embedding = self.angular_transform(r_hat, is_normalized=True)
+        else:
+            angular_embedding = self.angular_transform(vectors)  # (nedges, x)
         rbfs = self.rbf_transform(lengths)  # (nedges, y)
 
         if self.outer_product_with_cutoff:
-            cutoff = get_cutoff(lengths)
+            if cutoff is None:
+                cutoff = get_cutoff(lengths)
             # (nedges, x, y)
             outer_product = rbfs[:, :, None] * angular_embedding[:, None, :]
             # (nedges, x * y)
@@ -548,6 +669,8 @@ class MoleculeGNS(base.ModelMixin):
 
         # For backwards compatibility, exclude 'feat'
         feature_names = [k for k in self.edge_feature_names if k != "feat"]
+        if not feature_names:
+            return edge_features
         return torch.cat([edge_features, *[batch.edge_features[k] for k in feature_names]], dim=-1)
 
     def loss(self, batch: AbstractAtomBatch) -> base.ModelOutput:

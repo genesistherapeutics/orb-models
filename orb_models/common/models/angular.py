@@ -49,6 +49,7 @@ class SphericalHarmonics(torch.nn.Module):
         self._lmax = lmax
         self.dim = (lmax + 1) ** 2
         self._prof_str = f"spherical_harmonics({lmax})"
+        self._norm_scale: torch.Tensor | None
 
         _lmax = 11
         if self._lmax > _lmax:
@@ -56,41 +57,38 @@ class SphericalHarmonics(torch.nn.Module):
                 f"spherical_harmonics maximum l implemented is {_lmax}, send us an email to ask for more"
             )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # - PROFILER - with torch.autograd.profiler.record_function(self._prof_str):
-        if self.normalize:
+        if self.normalization == "integral":
+            scale = torch.cat(
+                [
+                    (math.sqrt(2 * l + 1) / math.sqrt(4 * math.pi))
+                    * torch.ones(2 * l + 1, dtype=torch.get_default_dtype())
+                    for l in range(self._lmax + 1)
+                ]
+            )
+            self.register_buffer("_norm_scale", scale, persistent=False)
+        elif self.normalization == "component":
+            scale = torch.cat(
+                [
+                    math.sqrt(2 * l + 1) * torch.ones(2 * l + 1, dtype=torch.get_default_dtype())
+                    for l in range(self._lmax + 1)
+                ]
+            )
+            self.register_buffer("_norm_scale", scale, persistent=False)
+        else:
+            self.register_buffer("_norm_scale", None, persistent=False)
+
+    def forward(self, x: torch.Tensor, *, is_normalized: bool = False) -> torch.Tensor:
+        if self.normalize and not is_normalized:
             x = torch.nn.functional.normalize(
                 x, dim=-1
             )  # forward 0's instead of nan for zero-radius
 
         sh = _spherical_harmonics(self._lmax, x[..., 0], x[..., 1], x[..., 2])
-        sh = torch.cat([sh[..., l * l : (l + 1) * (l + 1)] for l in range(self._lmax + 1)], dim=-1)
-
-        if self.normalization == "integral":
-            sh.mul_(
-                torch.cat(
-                    [
-                        (math.sqrt(2 * l + 1) / math.sqrt(4 * math.pi))
-                        * torch.ones(2 * l + 1, dtype=sh.dtype, device=sh.device)
-                        for l in range(self._lmax + 1)
-                    ]
-                )
-            )
-        elif self.normalization == "component":
-            sh.mul_(
-                torch.cat(
-                    [
-                        math.sqrt(2 * l + 1)
-                        * torch.ones(2 * l + 1, dtype=sh.dtype, device=sh.device)
-                        for l in range(self._lmax + 1)
-                    ]
-                )
-            )
-
+        if self._norm_scale is not None:
+            sh = sh * self._norm_scale.to(device=sh.device, dtype=sh.dtype)
         return sh
 
 
-@torch.jit.script
 def _spherical_harmonics(
     lmax: int, x: torch.Tensor, y: torch.Tensor, z: torch.Tensor
 ) -> torch.Tensor:
@@ -116,11 +114,13 @@ def _spherical_harmonics(
 
     sh_2_0 = math.sqrt(3.0) * x * z
     sh_2_1 = math.sqrt(3.0) * x * y
-    y2 = y.pow(2)
-    x2z2 = x.pow(2) + z.pow(2)
+    y2 = y * y
+    x2 = x * x
+    z2 = z * z
+    x2z2 = x2 + z2
     sh_2_2 = y2 - 0.5 * x2z2
     sh_2_3 = math.sqrt(3.0) * y * z
-    sh_2_4 = math.sqrt(3.0) / 2.0 * (z.pow(2) - x.pow(2))
+    sh_2_4 = (math.sqrt(3.0) / 2.0) * (z2 - x2)
 
     if lmax == 2:
         return torch.stack(

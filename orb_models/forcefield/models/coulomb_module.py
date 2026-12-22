@@ -1,3 +1,4 @@
+import inspect
 import math
 from typing import Any
 
@@ -12,6 +13,7 @@ from orb_models.common.atoms.graph_featurization import _compute_neighbor_list_w
 from orb_models.common.models.segment_ops import aggregate_nodes, segment_sum
 
 COULOMB_CONSTANT = 14.3996  # eV*A/e^2
+_PME_HAS_ENERGY_REDUCTION = "energy_reduction" in inspect.signature(particle_mesh_ewald).parameters
 
 
 class CoulombModule(torch.nn.Module):
@@ -81,17 +83,38 @@ class CoulombModule(torch.nn.Module):
         # only when forces/stress are requested; on the energy-only path they're absent, so we
         # fall back to the raw positions/cell.
         positions = batch.node_features.get("strained_positions", batch.node_features["positions"])
+        latent_charges = latent_charges.squeeze(-1)
+        batch_idx = batch.node_batch_index.to(device=positions.device)
+        n_node = batch.n_node.to(device=positions.device)
+        n_systems = n_node.shape[0]
+
+        if getattr(batch, "_all_nonperiodic", None) is True and not pme_kwargs:
+            return self._direct_coulomb_padded(
+                latent_charges,
+                positions,
+                batch_idx,
+                n_node,
+                n_systems,
+                max_n_node=getattr(batch, "_max_n_node", None),
+            )
+
         cell = batch.system_features.get("strained_cell", batch.system_features["cell"])
         pbc = batch.system_features["pbc"]
-        latent_charges = latent_charges.squeeze(-1)
 
         is_periodic = pbc.all(dim=-1)
         is_nonperiodic = (~pbc).all(dim=-1)
         if not (is_periodic | is_nonperiodic).all():
             raise NotImplementedError("1D and 2D PBC systems are not supported.")
-        batch_idx = batch.node_batch_index
-        n_node = batch.n_node
-        n_systems = n_node.shape[0]
+
+        if not torch.compiler.is_compiling() and bool(is_nonperiodic.all().item()):
+            return self._direct_coulomb_padded(
+                latent_charges,
+                positions,
+                batch_idx,
+                n_node,
+                n_systems,
+                max_n_node=getattr(batch, "_max_n_node", None),
+            )
 
         energy = torch.zeros(n_systems, device=positions.device, dtype=positions.dtype)
 
@@ -103,9 +126,11 @@ class CoulombModule(torch.nn.Module):
             np_positions = positions[np_atom_mask]
             np_n_node = n_node[np_sys_idx]
             np_batch_idx = torch.repeat_interleave(
-                torch.arange(np_sys_idx.shape[0], device=batch_idx.device), np_n_node
+                torch.arange(np_sys_idx.shape[0], device=batch_idx.device),
+                np_n_node,
+                output_size=np_positions.shape[0],
             )
-            energy[np_sys_idx] = self._direct_coulomb(
+            energy[np_sys_idx] = self._direct_coulomb_padded(
                 np_charges, np_positions, np_batch_idx, np_n_node, np_sys_idx.shape[0]
             )
 
@@ -131,6 +156,59 @@ class CoulombModule(torch.nn.Module):
             )
 
         return energy
+
+    def _direct_coulomb_padded(
+        self,
+        charges: torch.Tensor,
+        positions: torch.Tensor,
+        batch_idx: torch.Tensor,
+        n_node: torch.Tensor,
+        n_systems: int,
+        max_n_node: int | None = None,
+    ) -> torch.Tensor:
+        """Fast sync-free padded direct Coulomb sum for molecular batches."""
+        if n_systems == 0 or positions.shape[0] == 0:
+            return positions.new_zeros((n_systems,))
+        max_n = int(n_node.max().item()) if max_n_node is None else max_n_node
+        if max_n == 0:
+            return positions.new_zeros((n_systems,))
+        if max_n > 256:
+            return self._direct_coulomb(charges, positions, batch_idx, n_node, n_systems)
+
+        pad_n = ((max_n + 15) // 16) * 16
+        offsets = torch.zeros_like(n_node)
+        offsets[1:] = n_node[:-1].cumsum(0)
+        local_idx = torch.arange(positions.shape[0], device=positions.device) - offsets[batch_idx]
+
+        pos_pad = positions.new_zeros((n_systems, pad_n, 3))
+        q_pad = charges.new_zeros((n_systems, pad_n))
+        pos_pad[batch_idx, local_idx] = positions
+        q_pad[batch_idx, local_idx] = charges
+
+        idx = torch.arange(pad_n, device=positions.device)
+        valid = idx.unsqueeze(0) < n_node.unsqueeze(1)
+        not_self = ~torch.eye(pad_n, dtype=torch.bool, device=positions.device).unsqueeze(0)
+        valid_pair = valid.unsqueeze(2) & valid.unsqueeze(1) & not_self
+
+        diff = pos_pad.unsqueeze(2) - pos_pad.unsqueeze(1)
+        safe_dist_sq = (diff * diff).sum(dim=-1) + (~valid_pair).to(positions.dtype)
+        safe_dist = torch.sqrt(safe_dist_sq)
+
+        qq = (q_pad.unsqueeze(2) * q_pad.unsqueeze(1)) * valid_pair.to(positions.dtype)
+        if self.direct_coulomb_erf_damping_sigma is None:
+            pair_energy = qq / safe_dist
+        else:
+            convergence = torch.special.erf(
+                safe_dist / (self.direct_coulomb_erf_damping_sigma * math.sqrt(2.0))
+            )
+            pair_energy = qq * convergence / safe_dist
+
+        # Accumulate in float64 when in float32 to eliminate catastrophic cancellation
+        if pair_energy.dtype == torch.float32:
+            per_system = pair_energy.double().sum(dim=(1, 2)).to(positions.dtype)
+        else:
+            per_system = pair_energy.sum(dim=(1, 2))
+        return 0.5 * self.coulomb_constant * per_system
 
     def _direct_coulomb(
         self,
@@ -206,20 +284,28 @@ class CoulombModule(torch.nn.Module):
         # so E = k * sum(q_i*q_j/r) = sum(q_scaled_i * q_scaled_j / r).
         scaled_charges = charges * torch.sqrt(self.coulomb_constant)
 
-        per_system_energies = _particle_mesh_ewald(
-            positions=positions,
-            charges=scaled_charges,
-            cell=cell,
-            alpha=alpha,
-            mesh_dimensions=mesh_dimensions,
-            spline_order=self.pme_spline_order,
-            batch_idx=batch_idx.to(torch.int32),
-            neighbor_matrix=neighbor_matrix.to(torch.int32),
-            neighbor_matrix_shifts=neighbor_shift_matrix.to(torch.int32),
-            mask_value=positions.shape[0],
-            accuracy=self.pme_accuracy,
-            energy_reduction="system",
-        )
+        pme_call_kwargs: dict[str, Any] = {
+            "positions": positions,
+            "charges": scaled_charges,
+            "cell": cell,
+            "alpha": alpha,
+            "mesh_dimensions": mesh_dimensions,
+            "spline_order": self.pme_spline_order,
+            "batch_idx": batch_idx.to(torch.int32),
+            "neighbor_matrix": neighbor_matrix.to(torch.int32),
+            "neighbor_matrix_shifts": neighbor_shift_matrix.to(torch.int32),
+            "mask_value": positions.shape[0],
+            "accuracy": self.pme_accuracy,
+        }
+        if _PME_HAS_ENERGY_REDUCTION:
+            pme_call_kwargs["energy_reduction"] = "system"
+            per_system_energies = _particle_mesh_ewald(**pme_call_kwargs)
+        else:
+            pme_out = _particle_mesh_ewald(**pme_call_kwargs)
+            atom_energies = pme_out[0] if isinstance(pme_out, tuple) else pme_out
+            per_system_energies = segment_sum(
+                atom_energies.reshape(-1), batch_idx.long(), cell_3d.shape[0]
+            )
         return per_system_energies.to(positions.dtype)
 
 
@@ -274,23 +360,23 @@ def _fully_connected_senders_receivers(
     n_node: torch.Tensor, device: torch.device
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Create fully connected senders and receivers for a batch of non-periodic systems."""
-    offsets = torch.zeros(n_node.shape[0], device=device, dtype=torch.long)
-    offsets[1:] = n_node[:-1].cumsum(0)
+    n_node_dev = n_node.to(device=device, dtype=torch.long)
+    if n_node_dev.numel() == 0:
+        empty = torch.empty(0, device=device, dtype=torch.long)
+        return empty, empty
+    max_n = int(n_node_dev.max().item())
+    if max_n <= 1:
+        empty = torch.empty(0, device=device, dtype=torch.long)
+        return empty, empty
 
-    # For each system: senders = each atom repeated n times, receivers = tiled n times
-    senders = torch.cat(
-        [
-            torch.arange(n, device=device).repeat_interleave(n) + off
-            for n, off in zip(n_node, offsets, strict=True)
-        ]
-    )
-    receivers = torch.cat(
-        [
-            torch.arange(n, device=device).repeat(n) + off
-            for n, off in zip(n_node, offsets, strict=True)
-        ]
-    )
-    # Remove self-loops
-    mask = senders != receivers
-    senders, receivers = senders[mask], receivers[mask]
-    return senders, receivers
+    offsets = torch.zeros(n_node_dev.shape[0], device=device, dtype=torch.long)
+    offsets[1:] = n_node_dev[:-1].cumsum(0)
+
+    idx = torch.arange(max_n, device=device, dtype=torch.long)
+    valid = idx.unsqueeze(0) < n_node_dev.unsqueeze(1)
+    not_self = ~torch.eye(max_n, dtype=torch.bool, device=device).unsqueeze(0)
+    mask = valid.unsqueeze(2) & valid.unsqueeze(1) & not_self
+
+    b_idx, s_loc, r_loc = mask.nonzero(as_tuple=True)
+    base = offsets[b_idx]
+    return base + s_loc, base + r_loc

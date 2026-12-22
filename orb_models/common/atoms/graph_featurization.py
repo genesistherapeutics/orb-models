@@ -764,6 +764,38 @@ def _compute_neighbor_list_with_fallback(
     )
 
 
+def batch_compute_nonperiodic_radius_graph(
+    positions: torch.Tensor,
+    n_node: torch.Tensor,
+    node_batch_index: torch.Tensor,
+    offsets: torch.Tensor,
+    local_idx: torch.Tensor,
+    radius: float,
+    max_n_node: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fast exact batched radius graph for non-periodic molecules with max_n_node <= max_neighbors + 1."""
+    n_systems = n_node.shape[0]
+    pad_n = max_n_node
+    pos_pad = positions.new_zeros((n_systems, pad_n, 3))
+    pos_pad[node_batch_index, local_idx] = positions
+
+    diff = pos_pad.unsqueeze(2) - pos_pad.unsqueeze(1)  # [B, pad_n, pad_n, 3]
+    dist_sq = (diff * diff).sum(dim=-1)
+
+    idx = torch.arange(pad_n, device=positions.device)
+    valid = idx.unsqueeze(0) < n_node.unsqueeze(1)
+    not_self = ~torch.eye(pad_n, dtype=torch.bool, device=positions.device).unsqueeze(0)
+    mask = (dist_sq <= (radius * radius)) & valid.unsqueeze(2) & valid.unsqueeze(1) & not_self
+
+    n_edge = mask.sum(dim=(1, 2))
+    b_idx, s_loc, r_loc = mask.nonzero(as_tuple=True)
+    base = offsets[b_idx]
+    senders = base + s_loc
+    receivers = base + r_loc
+    vectors = positions[receivers] - positions[senders]
+    return senders, receivers, vectors, n_edge
+
+
 def batch_compute_pbc_radius_graph(
     *,
     positions: torch.Tensor,
@@ -820,6 +852,8 @@ def batch_compute_pbc_radius_graph(
         max_number_neighbors = max_number_neighbors[0]
         positions = positions.to(dtype=float_dtype, device=device)
         cells = cells.to(dtype=float_dtype, device=device)
+        n_node = n_node.to(device=device)
+        node_batch_index = node_batch_index.to(device=device)
         cells_batched = cells[node_batch_index]
         pbcs = pbcs.to(device=device)
 
