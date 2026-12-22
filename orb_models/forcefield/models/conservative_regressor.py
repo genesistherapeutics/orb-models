@@ -177,6 +177,9 @@ class ConservativeForcefieldRegressor(base.RegressorModelMixin[AtomGraphs]):
         *,
         compute_forces: bool = True,
         compute_stress: bool = True,
+        compute_rotational_grad: bool | None = None,
+        compute_extra_properties: bool = True,
+        decode: bool = True,
         fp64_energy: bool = True,
     ) -> dict[str, torch.Tensor]:
         """Compute absolute energy and conservative forces/stress.
@@ -194,19 +197,29 @@ class ConservativeForcefieldRegressor(base.RegressorModelMixin[AtomGraphs]):
                 "rotational_grad"     — equivariance regularisation gradient (B, 3, 3)
         """
         compute_stress = compute_stress and self.has_stress
+        if compute_rotational_grad is None:
+            compute_rotational_grad = self.training or ("rotational_grad" in self.loss_weights)
 
         if compute_forces or compute_stress:
-            geom = batch.compute_differentiable_edge_vectors()
-            assert geom.stress_displacement is not None
-            assert geom.rotation_generator is not None
-            batch.system_features["stress_displacement"] = geom.stress_displacement
-            batch.system_features["generator"] = geom.rotation_generator
+            geom = batch.compute_differentiable_edge_vectors(
+                use_stress_displacement=compute_stress,
+                use_rotation=compute_rotational_grad,
+            )
+            if geom.stress_displacement is not None:
+                batch.system_features["stress_displacement"] = geom.stress_displacement
+            else:
+                batch.system_features.pop("stress_displacement", None)
+            if geom.rotation_generator is not None:
+                batch.system_features["generator"] = geom.rotation_generator
+            else:
+                batch.system_features.pop("generator", None)
             batch.edge_features["vectors"] = geom.edge_vectors
             batch.node_features["strained_positions"] = geom.strained_positions
             batch.system_features["strained_cell"] = geom.strained_cell
 
-        out = self.model(batch)
+        out = self.model(batch, decode=decode)
         node_features = out["node_features"]
+        edge_lengths = out.pop("_edge_lengths", None)
 
         # Latent charges (and spins) are fed into the energy head
         latent_charges = None
@@ -232,7 +245,7 @@ class ConservativeForcefieldRegressor(base.RegressorModelMixin[AtomGraphs]):
             assert latent_spins is None, "Latent spins are predicted but not used."
             interaction_energy = energy_head(node_features, batch)
         if self.pair_repulsion:
-            interaction_energy += self.pair_repulsion_fn(batch)["energy"]
+            interaction_energy += self.pair_repulsion_fn(batch, edge_lengths=edge_lengths)["energy"]
 
         if self.coulomb_module is not None:
             assert latent_charges is not None, "CoulombModule requires a LatentChargeHead"
@@ -248,21 +261,23 @@ class ConservativeForcefieldRegressor(base.RegressorModelMixin[AtomGraphs]):
             forces, stress, rotational_grad = compute_gradient_forces_and_stress(
                 energy=interaction_energy,
                 positions=batch.node_features["positions"],
-                displacement=batch.system_features["stress_displacement"],
+                displacement=batch.system_features.get("stress_displacement"),
                 cell=batch.system_features["cell"],
                 training=self.training,
                 compute_stress=compute_stress,
-                generator=batch.system_features["generator"],
+                generator=batch.system_features.get("generator"),
             )
 
             if compute_forces:
                 out["forces"] = forces  # eV / A
-            if compute_stress:
+            if compute_stress and stress is not None:
                 out["stress"] = stress  # eV / A^3
-            out["rotational_grad"] = rotational_grad
+            if rotational_grad is not None:
+                out["rotational_grad"] = rotational_grad
 
-        for name in self.extra_properties:
-            out[name] = self.heads[name](node_features, batch)
+        if compute_extra_properties:
+            for name in self.extra_properties:
+                out[name] = self.heads[name](node_features, batch)
 
         return out
 
@@ -273,6 +288,7 @@ class ConservativeForcefieldRegressor(base.RegressorModelMixin[AtomGraphs]):
         *,
         compute_forces: bool = True,
         compute_stress: bool = True,
+        compute_extra_properties: bool = True,
         fp64_energy: bool = True,
         **kwargs,
     ) -> dict[str, torch.Tensor]:
@@ -283,6 +299,7 @@ class ConservativeForcefieldRegressor(base.RegressorModelMixin[AtomGraphs]):
             split: If True, split per-system predictions into a list.
             compute_forces: Include forces in the output.
             compute_stress: Include stress in the output.
+            compute_extra_properties: Include extra heads (e.g. confidence) in the output.
             fp64_energy: Upcast energy to fp64 before adding reference;
                 required to preserve kJ/mol resolution since reference
                 energies can be as high as ~1e4-1e5 eV.
@@ -302,6 +319,9 @@ class ConservativeForcefieldRegressor(base.RegressorModelMixin[AtomGraphs]):
             batch,
             compute_forces=compute_forces,
             compute_stress=compute_stress,
+            compute_rotational_grad=False,
+            compute_extra_properties=compute_extra_properties,
+            decode=False,
             fp64_energy=fp64_energy,
         )
 
@@ -311,14 +331,17 @@ class ConservativeForcefieldRegressor(base.RegressorModelMixin[AtomGraphs]):
         if compute_stress and "stress" in preds:
             out["stress"] = preds["stress"]
 
-        for name in self.extra_properties:
-            head = self.heads[name]
-            if isinstance(head, ForcefieldHead):
-                out[name] = preds[name]
-            elif isinstance(head, ConfidenceHead):
-                out[name] = torch.softmax(preds[name], dim=-1)
-            else:
-                raise ValueError(f"Expected ForcefieldHead or ConfidenceHead, got {type(head)}.")
+        if compute_extra_properties:
+            for name in self.extra_properties:
+                head = self.heads[name]
+                if isinstance(head, ForcefieldHead):
+                    out[name] = preds[name]
+                elif isinstance(head, ConfidenceHead):
+                    out[name] = torch.softmax(preds[name], dim=-1)
+                else:
+                    raise ValueError(
+                        f"Expected ForcefieldHead or ConfidenceHead, got {type(head)}."
+                    )
 
         if self.expose_charges:
             out["charges"] = preds["charges"]

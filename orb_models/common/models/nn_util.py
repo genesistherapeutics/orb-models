@@ -73,16 +73,16 @@ class ChargeSpinEmbedding(nn.Module):
     def forward(self, values: torch.Tensor) -> torch.Tensor:
         """Forward pass to embed charge or spin values."""
         assert len(values.shape) == 1, "Expected 1D tensor"
-        values = values.float()
-
         if self.embedding_type == "sin_emb" or self.embedding_type == "pos_emb":
-            x_proj = values.unsqueeze(-1) * self.W.unsqueeze(0) * 2 * torch.pi
+            vals = values.to(dtype=self.W.dtype)
+            x_proj = vals.unsqueeze(-1) * self.W.unsqueeze(0) * (2.0 * torch.pi)
             emb = torch.cat([torch.sin(x_proj), torch.cos(x_proj)], dim=-1)
             if self.embedding_target == "spin":
-                emb[values == 0] = 0
+                emb = torch.where((vals == 0).unsqueeze(-1), torch.zeros_like(emb), emb)
             return emb
 
-        elif self.embedding_type == "lin_emb":
+        values = values.float()
+        if self.embedding_type == "lin_emb":
             values_ = values.clone()
             if self.embedding_target == "spin":
                 values_[values_ == 0] = -100  # optional null spin handling
@@ -130,8 +130,8 @@ class ChargeSpinConditioner(nn.Module):
         self.emits_node_embs = emits_node_embs
         self.emits_edge_embs = emits_edge_embs
 
-    def forward(self, batch) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-        """Creates charge and spin embeddings for nodes and edges."""
+    def forward_system(self, batch) -> torch.Tensor:
+        """Compute system-level combined [charge, spin] embeddings of shape (n_systems, latent_dim)."""
         assert (
             batch.system_features is not None
             and "total_charge" in batch.system_features
@@ -143,11 +143,20 @@ class ChargeSpinConditioner(nn.Module):
 
         charge_emb = self.charge_embedding(charges)
         spin_emb = self.spin_embedding(spins)
-        combined_emb = torch.cat([charge_emb, spin_emb], dim=-1)
+        return torch.cat([charge_emb, spin_emb], dim=-1)
+
+    def forward(self, batch) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """Creates charge and spin embeddings for nodes and edges."""
+        combined_emb = self.forward_system(batch)
 
         node_embs, edge_embs = None, None
         if self.emits_node_embs:
-            node_embs = combined_emb.repeat_interleave(batch.n_node, dim=0)
+            idx = (
+                batch.get_node_batch_index()
+                if hasattr(batch, "get_node_batch_index")
+                else batch.node_batch_index
+            )
+            node_embs = combined_emb[idx.to(device=combined_emb.device)]
         if self.emits_edge_embs:
             edge_embs = combined_emb.repeat_interleave(batch.n_edge, dim=0)
 
@@ -342,12 +351,9 @@ class ScalarNormalizer(torch.nn.Module):
 
 def get_cutoff(r: torch.Tensor, r_max: float = 6.0) -> torch.Tensor:
     """Get a hardcoded cutoff function for attention. Default cutoff is 6 angstrom."""
-    p = 4  # polynomial order
-    envelope = (
-        1.0
-        - ((p + 1.0) * (p + 2.0) / 2.0) * torch.pow(r / r_max, p)  # type: ignore
-        + p * (p + 2.0) * torch.pow(r / r_max, p + 1)  # type: ignore
-        - (p * (p + 1.0) / 2) * torch.pow(r / r_max, p + 2)  # type: ignore
-    )
+    r_ratio = r * (1.0 / r_max)
+    r2 = r_ratio * r_ratio
+    r4 = r2 * r2
+    envelope = 1.0 - 15.0 * r4 + 24.0 * (r4 * r_ratio) - 10.0 * (r4 * r2)
     cutoff = (envelope * (r < r_max)).unsqueeze(-1)
     return cutoff

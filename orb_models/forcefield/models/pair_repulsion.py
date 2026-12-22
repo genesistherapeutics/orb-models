@@ -29,6 +29,7 @@ class ZBLBasis(torch.nn.Module):
         super().__init__()
         self.node_aggregation = node_aggregation
         self.compute_gradients = compute_gradients
+        self._p_int = int(p)
 
         # Pre-calculate the p coefficients for the ZBL potential
         self.register_buffer(
@@ -58,19 +59,35 @@ class ZBLBasis(torch.nn.Module):
         self.register_buffer("a_exp", torch.tensor(0.300), persistent=False)
         self.register_buffer("a_prefactor", torch.tensor(0.4543), persistent=False)
 
-    def forward(self, batch: AtomGraphs) -> dict:
+    def forward(
+        self,
+        batch: AtomGraphs,
+        *,
+        edge_lengths: torch.Tensor | None = None,
+        compute_gradients: bool | None = None,
+    ) -> dict:
         """Forward pass with energy, forces, and stress calculation.
 
         Args:
             batch: The input atom graphs.
+            edge_lengths: Optional precomputed edge lengths of shape (n_edges,).
+            compute_gradients: Optional per-call override for gradient/stress calculation.
 
         Returns:
             dict: Dictionary containing energy, forces, and stress tensor.
         """
+        do_gradients = (
+            self.compute_gradients
+            if compute_gradients is None
+            else (self.compute_gradients and compute_gradients)
+        )
         senders = batch.senders
         receivers = batch.receivers
-        one_hot = batch.node_features["atomic_numbers_embedding"]
-        atomic_numbers = torch.argmax(one_hot, dim=1)
+        if "atomic_numbers" in batch.node_features:
+            atomic_numbers = batch.node_features["atomic_numbers"]
+        else:
+            atomic_numbers = torch.argmax(batch.node_features["atomic_numbers_embedding"], dim=1)
+        n_nodes = atomic_numbers.shape[0]
         Z_u = atomic_numbers[senders] + 1
         Z_v = atomic_numbers[receivers] + 1
 
@@ -81,19 +98,12 @@ class ZBLBasis(torch.nn.Module):
             / (torch.pow(Z_u, self.a_exp) + torch.pow(Z_v, self.a_exp))  # type: ignore
         )
 
-        # Get pairwise distances and unit vectors
+        # Get pairwise distances
         vectors = batch.edge_features["vectors"]
-        x = vectors.norm(dim=1)  # distances between atoms
-
-        # Unit vectors from atom i to atom j
-        r_hat = vectors / x.unsqueeze(1)
+        x = vectors.norm(dim=1) if edge_lengths is None else edge_lengths
 
         # ZBL potential calculation
         r_over_a = x / a
-
-        # Calculate phi and its derivative
-        phi = torch.zeros_like(x)
-        dphi_dr_over_a = torch.zeros_like(x)
 
         exp_term = torch.exp(-self.d * r_over_a.unsqueeze(0))
         phi = torch.sum(self.c * exp_term, dim=0)
@@ -104,25 +114,42 @@ class ZBLBasis(torch.nn.Module):
 
         # Cutoff envelope
         r_max = self.covalent_radii[Z_u] + self.covalent_radii[Z_v]
-        envelope, denvelope_dr = self._polynomial_cutoff_with_derivative(x, r_max, self.p)
+        if do_gradients:
+            envelope, denvelope_dr = self._polynomial_cutoff_with_derivative(x, r_max, self.p)
+        elif self._p_int == 6:
+            mask = (x < r_max).to(dtype=x.dtype)
+            r_ratio = x / r_max
+            r2 = r_ratio * r_ratio
+            r4 = r2 * r2
+            r6 = r4 * r2
+            envelope = (1.0 - 28.0 * r6 + 48.0 * (r6 * r_ratio) - 21.0 * (r6 * r2)) * mask
+            denvelope_dr = envelope
+        else:
+            envelope, denvelope_dr = self._polynomial_cutoff_with_derivative(x, r_max, self.p)
 
         # Apply envelope to potential and its derivative (product rule)
         v_edges = 0.5 * v_edges_raw * envelope
 
-        V_ZBL = segment_ops.segment_sum(
-            v_edges,
-            senders,
-            one_hot.shape[0],
-        )
-        energy = segment_ops.aggregate_nodes(
-            V_ZBL,
-            batch.n_node,
-            reduction=self.node_aggregation,
-        )
+        if not do_gradients and self.node_aggregation == "sum":
+            edge_sys_idx = batch.node_batch_index.to(device=senders.device)[senders]
+            energy = segment_ops.segment_sum(v_edges, edge_sys_idx, batch.n_node.shape[0])
+        else:
+            V_ZBL = segment_ops.segment_sum(
+                v_edges,
+                senders,
+                n_nodes,
+            )
+            energy = segment_ops.aggregate_nodes(
+                V_ZBL,
+                batch.n_node,
+                reduction=self.node_aggregation,
+                node_batch_index=batch.node_batch_index,
+            )
 
         output = {"energy": energy}
 
-        if self.compute_gradients:
+        if do_gradients:
+            r_hat = vectors / x.unsqueeze(1)
             # Derivative of potential without envelope
             # d/dr(1/r * phi) = -1/r^2 * phi + 1/r * dphi/dr
             # dphi/dr = dphi/d(r/a) * d(r/a)/dr = dphi/d(r/a) * 1/a
@@ -140,7 +167,6 @@ class ZBLBasis(torch.nn.Module):
 
             # Accumulate forces for each atom (F_i = sum_j F_ij)
             # Need to handle both sender and receiver contributions
-            n_nodes = one_hot.shape[0]
             forces = torch.zeros(
                 (n_nodes, 3), device=force_vectors.device, dtype=force_vectors.dtype
             )
