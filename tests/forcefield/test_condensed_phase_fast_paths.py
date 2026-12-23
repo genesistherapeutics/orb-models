@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any, cast
+
 import ase
 import numpy as np
 import pytest
@@ -57,7 +59,7 @@ def _make_small_orbmol_like_model(device: str = "cuda") -> ConservativeForcefiel
         reference_energy=None,
     )
     model = ConservativeForcefieldRegressor(
-        heads={"energy": energy_head, "latent_charges": charge_head},
+        heads=cast(Any, {"energy": energy_head, "latent_charges": charge_head}),
         model=backbone,
         pair_repulsion=True,
         coulomb_module=CoulombModule(pme_accuracy=1e-6),
@@ -136,13 +138,15 @@ def test_fast_shared_triton_pme_matches_fallback_pme(
         q_fast, batch, compute_forces=True, compute_stress=False, compute_rotational_grad=False
     )
     assert f_direct is not None, "Expected try_fast_shared_pbc_pme to trigger"
-    grad_pos_q, dq_fast = torch.autograd.grad(
-        e_fast.sum(), [pos_fast, q_fast], allow_unused=True
-    )
+    grad_pos_q, dq_fast = torch.autograd.grad(e_fast.sum(), [pos_fast, q_fast], allow_unused=True)
     f_total_fast = f_direct if grad_pos_q is None else (-grad_pos_q + f_direct)
 
     # Force fallback path by clearing _gnn_edges_complete
-    batch_ref = adapter.from_ase_atoms_list([a0, a1], device="cuda") if is_batch else adapter.from_ase_atoms(a0, device="cuda")
+    batch_ref = (
+        adapter.from_ase_atoms_list([a0, a1], device="cuda")
+        if is_batch
+        else adapter.from_ase_atoms(a0, device="cuda")
+    )
     batch_ref._gnn_edges_complete = False
     pos_ref = batch_ref.node_features["positions"].clone().detach().requires_grad_(True)
     q_ref = q_fast.detach().clone().requires_grad_(True)
@@ -215,7 +219,9 @@ def test_periodic_md_fast_state_skin_and_cudagraph_parity() -> None:
         torch.set_float32_matmul_precision(prev_prec)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for BatchedPeriodicMDFastState")
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA required for BatchedPeriodicMDFastState"
+)
 def test_batched_periodic_md_fast_state_matches_calculator() -> None:
     """BatchedPeriodicMDFastState matches per-box ORBCalculator across diffusive steps."""
     prev_prec = torch.get_float32_matmul_precision()
@@ -255,7 +261,9 @@ def test_batched_periodic_md_fast_state_matches_calculator() -> None:
         torch.set_float32_matmul_precision(prev_prec)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for TF32 shift regression test")
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA required for TF32 shift regression test"
+)
 def test_periodic_boundary_bond_immune_to_tf32_cell_quantization() -> None:
     """Covalent pair straddling a non-dyadic box wall preserves exact FP32 bond length under TF32."""
     prev_prec = torch.get_float32_matmul_precision()

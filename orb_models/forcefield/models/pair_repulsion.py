@@ -144,7 +144,7 @@ class _FastZBLFn(torch.autograd.Function):
         return sys_e_f64.to(lengths.dtype)
 
     @staticmethod
-    def backward(ctx, grad_e: torch.Tensor):
+    def backward(ctx, grad_e: torch.Tensor):  # type: ignore[override]
         (dl,) = ctx.saved_tensors
         if ctx.is_batch:
             scale = grad_e.index_select(0, ctx.b_edge)

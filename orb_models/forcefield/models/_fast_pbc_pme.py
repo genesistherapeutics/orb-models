@@ -35,8 +35,12 @@ except ImportError:
 from orb_models.common.atoms.batch.graph_batch import AtomGraphs
 
 _TWOPI = 2.0 * math.pi
-_DEFAULT_SHARED_ALPHA = 0.52  # erfc(0.52 * 6.0) = 1.0e-5; optimal balance on 32^3/64^3 B-spline mesh
-_TARGET_MESH_SPACING_A = 0.50  # <= 0.50 A grid spacing -> 32^3 for <=16 A boxes, 64^3 for <=32 A boxes
+_DEFAULT_SHARED_ALPHA = (
+    0.52  # erfc(0.52 * 6.0) = 1.0e-5; optimal balance on 32^3/64^3 B-spline mesh
+)
+_TARGET_MESH_SPACING_A = (
+    0.50  # <= 0.50 A grid spacing -> 32^3 for <=16 A boxes, 64^3 for <=32 A boxes
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -166,7 +170,11 @@ def _get_cached_reciprocal_grid(
 
     if cell_np_cached is None:
         if cell_det.dtype == torch.float32 and len(cell_cpu_bytes) == n_systems * 9 * 4:
-            cell_f64_np = np.frombuffer(cell_cpu_bytes, dtype=np.float32).reshape(n_systems, 3, 3).astype(np.float64)
+            cell_f64_np = (
+                np.frombuffer(cell_cpu_bytes, dtype=np.float32)
+                .reshape(n_systems, 3, 3)
+                .astype(np.float64)
+            )
         else:
             cell_f64_np = cell_det.cpu().numpy().astype(np.float64)
     else:
@@ -207,7 +215,7 @@ class _StraightThroughChargeGrad(torch.autograd.Function):
         return sys_energy
 
     @staticmethod
-    def backward(
+    def backward(  # type: ignore[override]
         ctx: Any, grad_sys_energy: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, None, None]:
         (charge_grad,) = ctx.saved_tensors
@@ -281,11 +289,7 @@ if HAS_TRITON:
         gy = (by + iy - 1) & (NY - 1)
         gz = (bz + iz - 1) & (NZ - 1)
 
-        g_off = (
-            (((bi * NX + gx) * NY + gy) * NZ + gz)
-            if HAS_BATCH
-            else ((gx * NY + gy) * NZ + gz)
-        )
+        g_off = (((bi * NX + gx) * NY + gy) * NZ + gz) if HAS_BATCH else ((gx * NY + gy) * NZ + gz)
         tl.atomic_add(mesh_ptr + g_off, qi * w, mask=(w > 0.0))
 
     @triton.jit
@@ -595,9 +599,7 @@ def try_fast_shared_pbc_pme(
                 .contiguous()
             )
         else:
-            packed_fft = torch.cat(
-                [conv_phi.unsqueeze(0), neg_ik_conv.permute(3, 0, 1, 2)], dim=0
-            )
+            packed_fft = torch.cat([conv_phi.unsqueeze(0), neg_ik_conv.permute(3, 0, 1, 2)], dim=0)
             packed_real = (
                 torch.fft.irfftn(packed_fft, norm="forward", s=mesh_dims, dim=(1, 2, 3))
                 .to(torch.float32)

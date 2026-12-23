@@ -101,9 +101,21 @@ if HAS_TRITON:
             sy = tl.load(skin_shifts_ptr + e * 3 + 1, mask=m, other=0.0)
             sz = tl.load(skin_shifts_ptr + e * 3 + 2, mask=m, other=0.0)
 
-            vx = tl.load(pos_ptr + rj * 3 + 0, mask=m, other=0.0) - px_i + (sx * c00 + sy * c10 + sz * c20)
-            vy = tl.load(pos_ptr + rj * 3 + 1, mask=m, other=0.0) - py_i + (sx * c01 + sy * c11 + sz * c21)
-            vz = tl.load(pos_ptr + rj * 3 + 2, mask=m, other=0.0) - pz_i + (sx * c02 + sy * c12 + sz * c22)
+            vx = (
+                tl.load(pos_ptr + rj * 3 + 0, mask=m, other=0.0)
+                - px_i
+                + (sx * c00 + sy * c10 + sz * c20)
+            )
+            vy = (
+                tl.load(pos_ptr + rj * 3 + 1, mask=m, other=0.0)
+                - py_i
+                + (sx * c01 + sy * c11 + sz * c21)
+            )
+            vz = (
+                tl.load(pos_ptr + rj * 3 + 2, mask=m, other=0.0)
+                - pz_i
+                + (sx * c02 + sy * c12 + sz * c22)
+            )
             r2 = vx * vx + vy * vy + vz * vz
             cnt += tl.where(m & (r2 < radius_sq_val), 1, 0)
 
@@ -177,9 +189,21 @@ if HAS_TRITON:
             sy = tl.load(skin_shifts_ptr + e * 3 + 1, mask=m, other=0.0)
             sz = tl.load(skin_shifts_ptr + e * 3 + 2, mask=m, other=0.0)
 
-            vx = tl.load(pos_ptr + rj * 3 + 0, mask=m, other=0.0) - px_i + (sx * c00 + sy * c10 + sz * c20)
-            vy = tl.load(pos_ptr + rj * 3 + 1, mask=m, other=0.0) - py_i + (sx * c01 + sy * c11 + sz * c21)
-            vz = tl.load(pos_ptr + rj * 3 + 2, mask=m, other=0.0) - pz_i + (sx * c02 + sy * c12 + sz * c22)
+            vx = (
+                tl.load(pos_ptr + rj * 3 + 0, mask=m, other=0.0)
+                - px_i
+                + (sx * c00 + sy * c10 + sz * c20)
+            )
+            vy = (
+                tl.load(pos_ptr + rj * 3 + 1, mask=m, other=0.0)
+                - py_i
+                + (sx * c01 + sy * c11 + sz * c21)
+            )
+            vz = (
+                tl.load(pos_ptr + rj * 3 + 2, mask=m, other=0.0)
+                - pz_i
+                + (sx * c02 + sy * c12 + sz * c22)
+            )
             r2 = vx * vx + vy * vy + vz * vz
             act = m & (r2 < radius_sq_val) & (write_pos < E_ACT)
             tl.store(act_send_ptr + write_pos, idx_i64, mask=act)
@@ -229,9 +253,7 @@ if HAS_TRITON:
         tl.store(out_counts_ptr + idx, cnt, mask=mask)
 
 
-def build_csr_transpose(
-    receivers: torch.Tensor, n_nodes: int
-) -> tuple[torch.Tensor, torch.Tensor]:
+def build_csr_transpose(receivers: torch.Tensor, n_nodes: int) -> tuple[torch.Tensor, torch.Tensor]:
     """Build CSR transpose ``(recv_ptr, recv_perm)`` for atomic-free receiver scatter."""
     n_edges = receivers.shape[0]
     if n_edges == 0:
@@ -306,9 +328,7 @@ def _build_supercell_skin_gpu(
                     / (
                         vol
                         / float(
-                            np.linalg.norm(
-                                np.cross(cell_f64[(i + 1) % 3], cell_f64[(i + 2) % 3])
-                            )
+                            np.linalg.norm(np.cross(cell_f64[(i + 1) % 3], cell_f64[(i + 2) % 3]))
                         )
                     )
                 )
@@ -322,9 +342,7 @@ def _build_supercell_skin_gpu(
     gx, gy, gz = torch.meshgrid(rx, ry, rz, indexing="ij")
     shifts_grid = torch.stack([gx.reshape(-1), gy.reshape(-1), gz.reshape(-1)], dim=-1)  # [S, 3]
     cart_shifts = (shifts_grid.unsqueeze(-1) * cell.unsqueeze(0)).sum(dim=1)  # [S, 3]
-    zero_shift_mask = (
-        (shifts_grid[:, 0] == 0) & (shifts_grid[:, 1] == 0) & (shifts_grid[:, 2] == 0)
-    )
+    zero_shift_mask = (shifts_grid[:, 0] == 0) & (shifts_grid[:, 1] == 0) & (shifts_grid[:, 2] == 0)
 
     diff = (positions.unsqueeze(0) - positions.unsqueeze(1)).unsqueeze(2) + cart_shifts.view(
         1, 1, -1, 3
@@ -361,7 +379,17 @@ class _CapturedSkinCUDAGraph:
     graph: torch.cuda.CUDAGraph
     out_energy: torch.Tensor
     out_forces: torch.Tensor
+    out_charges: torch.Tensor | None
     last_cell_bytes: bytes
+
+    def result_dict(self) -> dict[str, torch.Tensor]:
+        out: dict[str, torch.Tensor] = {
+            "energy": self.out_energy,
+            "forces": self.out_forces,
+        }
+        if self.out_charges is not None:
+            out["charges"] = self.out_charges
+        return out
 
 
 class PeriodicMDFastState:
@@ -407,6 +435,8 @@ class PeriodicMDFastState:
         self.max_num_neighbors_t = torch.tensor(
             [self.max_num_neighbors], dtype=torch.long, device=device
         )
+        self.total_charge_t: torch.Tensor | None
+        self.spin_mult_t: torch.Tensor | None
         if self.has_charge_spin:
             self.total_charge_t = torch.tensor([self.charge], dtype=torch.float32, device=device)
             self.spin_mult_t = torch.tensor([self.spin], dtype=torch.float32, device=device)
@@ -417,8 +447,8 @@ class PeriodicMDFastState:
         # Precompute static reference energy, initial GNS encoded_nodes, and conditioning!
         gns = model.model
         with torch.no_grad():
-            energy_head = model.heads["energy"]
-            self.ref_energy_f64: torch.Tensor = energy_head.reference(  # type: ignore[attr-defined]
+            energy_head = cast(Any, model.heads["energy"])
+            self.ref_energy_f64: torch.Tensor = energy_head.reference(
                 self.atomic_numbers, self.n_node, node_batch_index=self.node_batch_index
             ).double()
 
@@ -444,7 +474,9 @@ class PeriodicMDFastState:
             ):
                 c_emb = gns.conditioner.charge_embedding(self.total_charge_t)
                 s_emb = gns.conditioner.spin_embedding(self.spin_mult_t)
-                self.precomputed_cond_nodes = torch.cat([c_emb, s_emb], dim=-1).detach().contiguous()
+                self.precomputed_cond_nodes = (
+                    torch.cat([c_emb, s_emb], dim=-1).detach().contiguous()
+                )
 
         # Check exact zero-contribution invariant for uncompacted skin CUDAGraph replay
         gnn_zero_outside_cutoff = all(
@@ -562,10 +594,11 @@ class PeriodicMDFastState:
         Returns ``(positions_gpu, skin_usable)``.
         """
         pos_wrapped_f64, frac_wrapped = _wrap_positions_f64_np(pos_f64, cell_f64)
-        positions = torch.from_numpy(
-            np.ascontiguousarray(pos_wrapped_f64, dtype=np.float32)
-        ).to(device=self.device)
+        positions = torch.from_numpy(np.ascontiguousarray(pos_wrapped_f64, dtype=np.float32)).to(
+            device=self.device
+        )
 
+        row_ptr_s: torch.Tensor | None
         min_h = _min_perp_height_f64(cell_f64)
         if min_h <= 2.0 * self.r_list + 0.25 and self.n_atoms <= 1024:
             send_s, recv_s, shifts_s, row_ptr_s = _build_supercell_skin_gpu(
@@ -702,10 +735,7 @@ class PeriodicMDFastState:
                 matching_cg.positions.copy_(torch.from_numpy(pos_host_f32))  # type: ignore[arg-type]
             matching_cg.graph.replay()
             self.cudagraph_replays += 1
-            return {
-                "energy": matching_cg.out_energy,
-                "forces": matching_cg.out_forces,
-            }
+            return matching_cg.result_dict()
 
         if cell_gpu is None:
             cell_gpu = torch.from_numpy(cell_f32).to(device=self.device)
@@ -768,10 +798,7 @@ class PeriodicMDFastState:
                 )
             cg_entry.graph.replay()
             self.cudagraph_replays += 1
-            return {
-                "energy": cg_entry.out_energy,
-                "forces": cg_entry.out_forces,
-            }
+            return cg_entry.result_dict()
 
         # Allocate static skin + in-graph compacted active buffers and capture CUDAGraph!
         cg_pos = (
@@ -950,16 +977,14 @@ class PeriodicMDFastState:
             graph=cg_graph,
             out_energy=captured_out["energy"],
             out_forces=captured_out["forces"],
+            out_charges=captured_out.get("charges"),
             last_cell_bytes=cell_bytes,
         )
         self._cg_cache[cg_key] = new_entry
         self.cudagraph_captures += 1
         new_entry.graph.replay()
         self.cudagraph_replays += 1
-        return {
-            "energy": new_entry.out_energy,
-            "forces": new_entry.out_forces,
-        }
+        return new_entry.result_dict()
 
     def build_batch(self, pos_A: np.ndarray, cell_A: np.ndarray) -> AtomGraphs:
         """Construct an exact ``< r_cut`` compacted ``AtomGraphs`` using the Verlet skin."""
@@ -972,6 +997,7 @@ class PeriodicMDFastState:
 
         use_skin, pos_eff_f64, pos_wrapped_override_f64 = self._check_skin_valid(pos_f64, cell_f64)
 
+        neighbor_ptr: torch.Tensor | None
         if use_skin:
             assert (
                 pos_eff_f64 is not None
@@ -981,9 +1007,9 @@ class PeriodicMDFastState:
                 and self._skin_row_ptr is not None
             )
             self.skin_hits += 1
-            positions = torch.from_numpy(
-                np.ascontiguousarray(pos_eff_f64, dtype=np.float32)
-            ).to(device=self.device)
+            positions = torch.from_numpy(np.ascontiguousarray(pos_eff_f64, dtype=np.float32)).to(
+                device=self.device
+            )
 
             vec_skin = (
                 positions[self._skin_receivers]
@@ -1081,7 +1107,9 @@ class PeriodicMDFastState:
                         if self.n_atoms > 0
                         else 0
                     )
-                    edges_complete = self.max_num_neighbors == -1 or max_deg <= self.max_num_neighbors
+                    edges_complete = (
+                        self.max_num_neighbors == -1 or max_deg <= self.max_num_neighbors
+                    )
                 else:
                     edge_idx, edge_vectors, unit_shifts, neighbor_ptr, edges_complete = cast(
                         tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, bool],
@@ -1169,7 +1197,6 @@ class PeriodicMDFastState:
             and compute_forces
             and not compute_stress
             and not compute_extra_properties
-            and not self.model.expose_charges
             and not torch.compiler.is_compiling()
         ):
             cg_out = self._evaluate_cudagraph(
@@ -1262,8 +1289,8 @@ class BatchedPeriodicMDFastState:
 
         gns = model.model
         with torch.no_grad():
-            energy_head = model.heads["energy"]
-            self.ref_energy_f64: torch.Tensor = energy_head.reference(  # type: ignore[attr-defined]
+            energy_head = cast(Any, model.heads["energy"])
+            self.ref_energy_f64: torch.Tensor = energy_head.reference(
                 self.atomic_numbers, self.n_node, node_batch_index=self.node_batch_index
             ).double()
 
@@ -1288,7 +1315,9 @@ class BatchedPeriodicMDFastState:
             ):
                 c_emb = gns.conditioner.charge_embedding(self.total_charge_t)
                 s_emb = gns.conditioner.spin_embedding(self.spin_mult_t)
-                self.precomputed_cond_nodes = torch.cat([c_emb, s_emb], dim=-1).detach().contiguous()
+                self.precomputed_cond_nodes = (
+                    torch.cat([c_emb, s_emb], dim=-1).detach().contiguous()
+                )
 
         self._box_skins: list[_PerBoxSkin | None] = [None] * self.n_systems
         self._cat_senders: torch.Tensor | None = None
@@ -1334,9 +1363,7 @@ class BatchedPeriodicMDFastState:
                     self.verlet_skin - 2e-3
                 ):
                     valid = True
-                    pos_eff_all[i0:i1] = ((skin.frac_ref_f64 + dfrac) @ cell_f64).astype(
-                        np.float32
-                    )
+                    pos_eff_all[i0:i1] = ((skin.frac_ref_f64 + dfrac) @ cell_f64).astype(np.float32)
                     self.skin_hits += 1
 
             if not valid:
@@ -1347,6 +1374,7 @@ class BatchedPeriodicMDFastState:
                 pos_eff_all[i0:i1] = pos_w_f32
                 pos_b_gpu = torch.from_numpy(pos_w_f32).to(device=self.device)
                 cell_b_gpu = torch.from_numpy(cells_f32[b]).to(device=self.device)
+                rptr_loc: torch.Tensor | None
                 min_h = _min_perp_height_f64(cell_f64)
                 n_b = i1 - i0
                 if min_h <= 2.0 * self.r_list + 0.25 and n_b <= 1024:
@@ -1398,9 +1426,7 @@ class BatchedPeriodicMDFastState:
                 recv_parts.append(sk.receivers_local + n_off)
                 shift_parts.append(sk.unit_shifts)
                 e_cnt_b = int(sk.senders_local.shape[0])
-                ebox_parts.append(
-                    torch.full((e_cnt_b,), b, dtype=torch.long, device=self.device)
-                )
+                ebox_parts.append(torch.full((e_cnt_b,), b, dtype=torch.long, device=self.device))
                 rptr_parts.append(sk.row_ptr_local[1:] + e_offset)
                 e_offset += e_cnt_b
                 all_comp = all_comp and sk.complete

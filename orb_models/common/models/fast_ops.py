@@ -604,7 +604,11 @@ if HAS_TRITON:
         """128-bit vectorized 4-row-per-CTA FP16 bias + SiLU in-place forward epilogue."""
         pid = tl.program_id(0)
         offs_h = tl.arange(0, H)
-        b = tl.load(bias_ptr + offs_h).to(tl.float32) if HAS_BIAS else tl.zeros((H,), dtype=tl.float32)
+        b = (
+            tl.load(bias_ptr + offs_h).to(tl.float32)
+            if HAS_BIAS
+            else tl.zeros((H,), dtype=tl.float32)
+        )
         base_row = pid * 4
         for r_off in tl.static_range(4):
             row = base_row + r_off
@@ -916,7 +920,9 @@ if HAS_TRITON:
             col = offs % H
             z = z + tl.load(bias_ptr + col)
         if SAVE_Z:
-            tl.store(z_save_fp16_ptr + offs, tl.clamp(z, -65504.0, 65504.0).to(tl.float16), mask=mask)
+            tl.store(
+                z_save_fp16_ptr + offs, tl.clamp(z, -65504.0, 65504.0).to(tl.float16), mask=mask
+            )
         h = z * tl.sigmoid(z)
         tl.store(z_fp16_ptr + offs, tl.clamp(h, -65504.0, 65504.0).to(tl.float16), mask=mask)
 
@@ -960,7 +966,9 @@ if HAS_TRITON:
             col = offs % H
             z = z + tl.load(bias_ptr + col)
         if SAVE_Z:
-            tl.store(z_save_fp16_ptr + offs, tl.clamp(z, -65504.0, 65504.0).to(tl.float16), mask=mask)
+            tl.store(
+                z_save_fp16_ptr + offs, tl.clamp(z, -65504.0, 65504.0).to(tl.float16), mask=mask
+            )
         h = z * tl.sigmoid(z)
         tl.store(h_fp16_ptr + offs, tl.clamp(h, -65504.0, 65504.0).to(tl.float16), mask=mask)
 
@@ -1061,9 +1069,9 @@ if HAS_TRITON:
         s = tl.load(senders_ptr + offs_e, mask=mask_e, other=0)
         r = tl.load(receivers_ptr + offs_e, mask=mask_e, other=0)
         dz = (
-            tl.load(dz_fp16_ptr + offs_e[:, None] * H + offs_h[None, :], mask=mask_2d, other=0.0).to(
-                tl.float32
-            )
+            tl.load(
+                dz_fp16_ptr + offs_e[:, None] * H + offs_h[None, :], mask=mask_2d, other=0.0
+            ).to(tl.float32)
             * INV_SCALE
         )
         tl.atomic_add(dnsr_f32_ptr + s[:, None] * (2 * H) + offs_h[None, :], dz, mask=mask_2d)
@@ -1164,7 +1172,7 @@ class _GatedDualScatterCatFn(torch.autograd.Function):
         return out
 
     @staticmethod
-    def backward(ctx, grad_out: torch.Tensor):
+    def backward(ctx, grad_out: torch.Tensor):  # type: ignore[override]
         nodes, u_c, logits_c, cutoff_c, senders, receivers = ctx.saved_tensors
         has_cutoff = ctx.has_cutoff
         d = nodes.shape[1]
@@ -1535,7 +1543,7 @@ class _FusedEdgeMLPFn(torch.autograd.Function):
         return y
 
     @staticmethod
-    def backward(ctx, grad_y: torch.Tensor):
+    def backward(ctx, grad_y: torch.Tensor):  # type: ignore[override]
         if not ctx.use_tc or torch.is_grad_enabled():
             if not ctx.use_tc:
                 z0, z1, z2, senders, receivers, w0_e, w0_sr, w1, w2, nw = ctx.saved_tensors
@@ -1855,7 +1863,7 @@ class _FusedStandardMLPFn(torch.autograd.Function):
         return y
 
     @staticmethod
-    def backward(ctx, grad_y: torch.Tensor):
+    def backward(ctx, grad_y: torch.Tensor):  # type: ignore[override]
         if not ctx.use_tc or torch.is_grad_enabled():
             if not ctx.use_tc:
                 z0, z1, z2, w0, w1, w2, nw = ctx.saved_tensors
@@ -2108,7 +2116,7 @@ class _FastHighEdgeMLPFn(torch.autograd.Function):
         return y_out
 
     @staticmethod
-    def backward(ctx, grad_y: torch.Tensor):
+    def backward(ctx, grad_y: torch.Tensor):  # type: ignore[override]
         if ctx.empty:
             de = grad_y.new_empty((0, ctx.payload[0].shape[1])) if ctx.need_edges_grad else None
             dn = (
@@ -2330,7 +2338,7 @@ class _FastHighStandardMLPFn(torch.autograd.Function):
         return y_out
 
     @staticmethod
-    def backward(ctx, grad_y: torch.Tensor):
+    def backward(ctx, grad_y: torch.Tensor):  # type: ignore[override]
         if ctx.empty:
             return grad_y.new_empty((0, ctx.payload[0].shape[1])), None, None
 
@@ -2472,7 +2480,7 @@ class _FusedBessel8SH3OuterCutoffFn(torch.autograd.Function):
         return feat_out, len_out, cut_out
 
     @staticmethod
-    def backward(
+    def backward(  # type: ignore[override]
         ctx,
         dfeat: torch.Tensor | None,
         dlen: torch.Tensor | None,

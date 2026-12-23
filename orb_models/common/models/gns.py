@@ -97,14 +97,12 @@ class Encoder(nn.Module):
         if precomputed_nodes is not None:
             encoded_nodes = precomputed_nodes
         else:
-            encoded_nodes = try_fused_mlp_and_norm(
+            fused_nodes = try_fused_mlp_and_norm(
                 self._node_fn, node_features, training=self.training
             )
-            if encoded_nodes is None:
-                encoded_nodes = self._node_fn(node_features)
-        encoded_edges = try_fused_mlp_and_norm(self._edge_fn, edge_features, training=self.training)
-        if encoded_edges is None:
-            encoded_edges = self._edge_fn(edge_features)
+            encoded_nodes = self._node_fn(node_features) if fused_nodes is None else fused_nodes
+        fused_edges = try_fused_mlp_and_norm(self._edge_fn, edge_features, training=self.training)
+        encoded_edges = self._edge_fn(edge_features) if fused_edges is None else fused_edges
         return encoded_nodes, encoded_edges
 
 
@@ -294,7 +292,11 @@ class AttentionInteractionNetwork(nn.Module):
         if cond_nodes is not None and self._node_cond != "none":
             proj_cond = self._cond_node_proj(cond_nodes)
             if self._node_cond == "additive":
-                if proj_cond.shape[0] != nodes.shape[0] and proj_cond.shape[0] != 1 and node_batch_index is not None:
+                if (
+                    proj_cond.shape[0] != nodes.shape[0]
+                    and proj_cond.shape[0] != 1
+                    and node_batch_index is not None
+                ):
                     proj_cond = proj_cond[node_batch_index]
                 nodes = nodes + proj_cond
             elif self._node_cond == "concatenative":
@@ -607,7 +609,9 @@ class MoleculeGNS(base.ModelMixin):
         precomputed_nodes = (
             getattr(batch, "_precomputed_encoded_nodes", None) if not self.training else None
         )
-        node_features = edge_features if precomputed_nodes is not None else self.featurize_nodes(batch)
+        node_features = (
+            edge_features if precomputed_nodes is not None else self.featurize_nodes(batch)
+        )
         node_batch_index = None
         if self.conditioner is not None:
             precomputed_cond = (

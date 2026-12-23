@@ -330,7 +330,8 @@ class ScalarNormalizer(torch.nn.Module):
         self.online = online
 
     def _get_cached_sigma(self) -> torch.Tensor:
-        rv = self.bn.running_var  # type: ignore[union-attr]
+        rv = self.bn.running_var
+        assert rv is not None
         if not self.training:
             key = (rv.data_ptr(), rv._version, rv.device)
             cached = self.__dict__.get("_sigma_cache")

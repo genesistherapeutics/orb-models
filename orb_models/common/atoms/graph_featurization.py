@@ -534,6 +534,40 @@ def select_k_neighbors_from_alchemi_neighbor_matrix(
     return knn_neighbor_matrix, knn_num_neighbors, knn_shift_matrix
 
 
+@typing.overload
+def compute_pbc_radius_graph(
+    *,
+    positions: torch.Tensor,
+    cell: torch.Tensor,
+    pbc: torch.Tensor,
+    radius: float | torch.Tensor,
+    max_number_neighbors: int,
+    edge_method: EdgeCreationMethod | None = None,
+    n_workers: int = 1,
+    device: torch.device | str | int | None = None,
+    half_supercell: bool | None = None,
+    float_dtype: torch.dtype = torch.float32,
+    return_csr_info: Literal[False] = ...,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]: ...
+
+
+@typing.overload
+def compute_pbc_radius_graph(
+    *,
+    positions: torch.Tensor,
+    cell: torch.Tensor,
+    pbc: torch.Tensor,
+    radius: float | torch.Tensor,
+    max_number_neighbors: int,
+    edge_method: EdgeCreationMethod | None = None,
+    n_workers: int = 1,
+    device: torch.device | str | int | None = None,
+    half_supercell: bool | None = None,
+    float_dtype: torch.dtype = torch.float32,
+    return_csr_info: Literal[True],
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, bool]: ...
+
+
 def compute_pbc_radius_graph(
     *,
     positions: torch.Tensor,
@@ -547,9 +581,10 @@ def compute_pbc_radius_graph(
     half_supercell: bool | None = None,
     float_dtype: torch.dtype = torch.float32,
     return_csr_info: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | tuple[
-    torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, bool
-]:
+) -> (
+    tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+    | tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, bool]
+):
     """Computes graph edges within a max radius and num_neighbors, accounting for periodic-boundary conditions.
 
     Args:
@@ -621,9 +656,7 @@ def compute_pbc_radius_graph(
             neighbor_shift_matrix=neighbor_shift_matrix,
             fill_value=-1,
         )
-        cartesian_shifts = (unit_shifts.to(cell.dtype).unsqueeze(-1) * cell.unsqueeze(0)).sum(
-            dim=1
-        )
+        cartesian_shifts = (unit_shifts.to(cell.dtype).unsqueeze(-1) * cell.unsqueeze(0)).sum(dim=1)
         senders, receivers = edges
         vectors = positions[receivers] - positions[senders] + cartesian_shifts
         edges = torch.stack((senders, receivers), dim=0)
@@ -940,13 +973,9 @@ def batch_compute_pbc_radius_graph(
             ).sum(dim=1)
         else:
             edge_cells = cells[node_batch_index[senders.long()]]
-            cartesian_shifts = (unit_shifts.to(cells.dtype).unsqueeze(-1) * edge_cells).sum(
-                dim=1
-            )
+            cartesian_shifts = (unit_shifts.to(cells.dtype).unsqueeze(-1) * edge_cells).sum(dim=1)
         vectors = positions[receivers] - positions[senders] + cartesian_shifts
-        n_edges = aggregate_nodes(
-            num_neighbors, n_node, "sum", node_batch_index=node_batch_index
-        )
+        n_edges = aggregate_nodes(num_neighbors, n_node, "sum", node_batch_index=node_batch_index)
 
         if return_csr_info:
             return edges, vectors, unit_shifts, n_edges, neighbor_ptr, edges_complete

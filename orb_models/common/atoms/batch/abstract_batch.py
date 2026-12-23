@@ -46,6 +46,9 @@ class AbstractAtomBatch(ABC):
         tags (Optional[torch.Tensor]): An tensor of shape (batch_size,) conaining per-atom tags (like ase).
     """
 
+    _cell_bytes: bytes | None = None
+    _cell_bytes_ver: tuple[int, int] | None = None
+
     def __init__(
         self,
         n_node: torch.Tensor,
