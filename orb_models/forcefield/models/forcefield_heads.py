@@ -178,6 +178,11 @@ class EnergyHead(ForcefieldHead):
         kJ/mol resolution, so `fp64=True` is the default and is required if the absolute value needs to be accurate
         to sub-eV. `fp64=False` returns the sum in the input dtype and corresponds to the old behaviour.
         """
+        precomputed_ref = getattr(batch, "_precomputed_ref_energy_f64", None)
+        if precomputed_ref is not None and not self.training:
+            if fp64:
+                return interaction_energy.double() + precomputed_ref
+            return interaction_energy + precomputed_ref.to(interaction_energy.dtype)
         ref = self.reference(
             batch.atomic_numbers, batch.n_node, node_batch_index=batch.node_batch_index
         )

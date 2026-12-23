@@ -160,6 +160,11 @@ class ConservativeForcefieldRegressor(base.RegressorModelMixin[AtomGraphs]):
         return props
 
     @property
+    def grad_forces_name(self) -> str:
+        """Backward-compatible alias for the conservative forces output key."""
+        return "forces"
+
+    @property
     def autograd_derivative_keys(self) -> frozenset[str]:
         """Forward() output keys computed via autograd on the energy.
 
@@ -247,9 +252,16 @@ class ConservativeForcefieldRegressor(base.RegressorModelMixin[AtomGraphs]):
         if self.pair_repulsion:
             interaction_energy += self.pair_repulsion_fn(batch, edge_lengths=edge_lengths)["energy"]
 
+        analytic_coulomb_forces: torch.Tensor | None = None
         if self.coulomb_module is not None:
             assert latent_charges is not None, "CoulombModule requires a LatentChargeHead"
-            coulomb_energy = self.coulomb_module(latent_charges, batch)
+            coulomb_energy, analytic_coulomb_forces = self.coulomb_module.forward_with_forces(
+                latent_charges,
+                batch,
+                compute_forces=compute_forces,
+                compute_stress=compute_stress,
+                compute_rotational_grad=bool(compute_rotational_grad),
+            )
             interaction_energy = interaction_energy + coulomb_energy
 
         out["interaction_energy"] = interaction_energy
@@ -267,6 +279,8 @@ class ConservativeForcefieldRegressor(base.RegressorModelMixin[AtomGraphs]):
                 compute_stress=compute_stress,
                 generator=batch.system_features.get("generator"),
             )
+            if analytic_coulomb_forces is not None:
+                forces = forces + analytic_coulomb_forces
 
             if compute_forces:
                 out["forces"] = forces  # eV / A

@@ -11,6 +11,7 @@ from nvalchemiops.torch.interactions.electrostatics import (
 from orb_models.common.atoms.batch.graph_batch import AtomGraphs
 from orb_models.common.atoms.graph_featurization import _compute_neighbor_list_with_fallback
 from orb_models.common.models.segment_ops import aggregate_nodes, segment_sum
+from orb_models.forcefield.models._fast_pbc_pme import try_fast_shared_pbc_pme
 
 COULOMB_CONSTANT = 14.3996  # eV*A/e^2
 _PME_HAS_ENERGY_REDUCTION = "energy_reduction" in inspect.signature(particle_mesh_ewald).parameters
@@ -60,15 +61,27 @@ class CoulombModule(torch.nn.Module):
         *,
         kwargs: dict[str, Any] = {},
     ) -> torch.Tensor:
-        """Compute per-system electrostatic energy.
+        """Compute per-system electrostatic energy."""
+        energy, _ = self.forward_with_forces(
+            latent_charges,
+            batch,
+            compute_forces=False,
+            compute_stress=True,
+            kwargs=kwargs,
+        )
+        return energy
 
-        For non-periodic systems we use the direct Coulomb sum; for periodic systems we use Particle Mesh Ewald.
-
-        Args:
-            latent_charges: (n_atoms, 1) predicted charges (must require grad).
-            batch: AtomGraphs batch (strained_positions, strained_cell, pbc read from here).
-            kwargs: Additional keyword arguments to _direct_coulomb and _particle_mesh_ewald. (Useful for testing.)
-        """
+    def forward_with_forces(
+        self,
+        latent_charges: torch.Tensor,
+        batch: AtomGraphs,
+        *,
+        compute_forces: bool = True,
+        compute_stress: bool = False,
+        compute_rotational_grad: bool = False,
+        kwargs: dict[str, Any] = {},
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Compute per-system electrostatic energy and optional analytical PME forces."""
         # Validate kwargs against accepted PME parameters.
         _valid_pme_kwargs = {"pme_cutoff", "pme_alpha", "pme_mesh_dimensions"}
         if kwargs:
@@ -79,27 +92,61 @@ class CoulombModule(torch.nn.Module):
                 )
         pme_kwargs = {k: v for k, v in kwargs.items() if k in _valid_pme_kwargs}
 
-        # The regressor injects strained positions/cell (the strain trick for autograd stress)
-        # only when forces/stress are requested; on the energy-only path they're absent, so we
-        # fall back to the raw positions/cell.
         positions = batch.node_features.get("strained_positions", batch.node_features["positions"])
-        latent_charges = latent_charges.squeeze(-1)
+        latent_charges = latent_charges.squeeze(-1).to(
+            device=positions.device, dtype=positions.dtype
+        )
+        coul_const = self.coulomb_constant.to(device=positions.device, dtype=positions.dtype)
         batch_idx = batch.node_batch_index.to(device=positions.device)
         n_node = batch.n_node.to(device=positions.device)
         n_systems = n_node.shape[0]
 
         if getattr(batch, "_all_nonperiodic", None) is True and not pme_kwargs:
-            return self._direct_coulomb_padded(
-                latent_charges,
-                positions,
-                batch_idx,
-                n_node,
-                n_systems,
-                max_n_node=getattr(batch, "_max_n_node", None),
+            return (
+                self._direct_coulomb_padded(
+                    latent_charges,
+                    positions,
+                    batch_idx,
+                    n_node,
+                    n_systems,
+                    max_n_node=getattr(batch, "_max_n_node", None),
+                ),
+                None,
             )
+
+        if (
+            not self.training
+            and not pme_kwargs
+            and not compute_stress
+            and not compute_rotational_grad
+            and getattr(batch, "_all_periodic", None) is True
+        ):
+            scaled_charges = latent_charges * torch.sqrt(coul_const)
+            fast_res = try_fast_shared_pbc_pme(
+                scaled_charges,
+                batch,
+                spline_order=self.pme_spline_order,
+                compute_forces=compute_forces,
+                compute_stress=compute_stress,
+            )
+            if fast_res is not None:
+                return fast_res
 
         cell = batch.system_features.get("strained_cell", batch.system_features["cell"])
         pbc = batch.system_features["pbc"]
+
+        if getattr(batch, "_all_periodic", None) is True:
+            return (
+                self._particle_mesh_ewald(
+                    latent_charges,
+                    positions,
+                    cell,
+                    batch_idx,
+                    pbc,
+                    **pme_kwargs,
+                ),
+                None,
+            )
 
         is_periodic = pbc.all(dim=-1)
         is_nonperiodic = (~pbc).all(dim=-1)
@@ -107,13 +154,16 @@ class CoulombModule(torch.nn.Module):
             raise NotImplementedError("1D and 2D PBC systems are not supported.")
 
         if not torch.compiler.is_compiling() and bool(is_nonperiodic.all().item()):
-            return self._direct_coulomb_padded(
-                latent_charges,
-                positions,
-                batch_idx,
-                n_node,
-                n_systems,
-                max_n_node=getattr(batch, "_max_n_node", None),
+            return (
+                self._direct_coulomb_padded(
+                    latent_charges,
+                    positions,
+                    batch_idx,
+                    n_node,
+                    n_systems,
+                    max_n_node=getattr(batch, "_max_n_node", None),
+                ),
+                None,
             )
 
         energy = torch.zeros(n_systems, device=positions.device, dtype=positions.dtype)
@@ -155,7 +205,7 @@ class CoulombModule(torch.nn.Module):
                 **pme_kwargs,
             )
 
-        return energy
+        return energy, None
 
     def _direct_coulomb_padded(
         self,
@@ -208,7 +258,8 @@ class CoulombModule(torch.nn.Module):
             per_system = pair_energy.double().sum(dim=(1, 2)).to(positions.dtype)
         else:
             per_system = pair_energy.sum(dim=(1, 2))
-        return 0.5 * self.coulomb_constant * per_system
+        coul_const = self.coulomb_constant.to(device=positions.device, dtype=positions.dtype)
+        return 0.5 * coul_const * per_system
 
     def _direct_coulomb(
         self,
@@ -244,7 +295,8 @@ class CoulombModule(torch.nn.Module):
         per_system = segment_sum(per_atom_energy, batch_idx, n_systems)
 
         # Factor 0.5 for double counting, apply Coulomb constant
-        return 0.5 * self.coulomb_constant * per_system
+        coul_const = self.coulomb_constant.to(device=positions.device, dtype=positions.dtype)
+        return 0.5 * coul_const * per_system
 
     def _particle_mesh_ewald(
         self,
@@ -264,6 +316,8 @@ class CoulombModule(torch.nn.Module):
         erfc cutoff; reciprocal-space is O(N log N) due to FFT on the mesh).
         """
         cell_3d = cell.view(-1, 3, 3) if cell.dim() == 2 else cell
+        is_single = cell_3d.shape[0] == 1
+        pme_batch_idx = None if is_single else batch_idx.to(torch.int32)
 
         alpha, mesh_dimensions, neighbor_matrix, neighbor_shift_matrix = (
             _estimate_pme_params_and_neighbors(
@@ -271,7 +325,7 @@ class CoulombModule(torch.nn.Module):
                 cell,
                 cell_3d,
                 pbc,
-                batch_idx=batch_idx.to(torch.int32),
+                batch_idx=pme_batch_idx,
                 accuracy=self.pme_accuracy,
                 pme_cutoff=pme_cutoff,
                 pme_alpha=pme_alpha,
@@ -282,7 +336,8 @@ class CoulombModule(torch.nn.Module):
         # nvalchemiops computes pure q_i*q_j/r (no Coulomb constant).
         # We absorb our constant by scaling charges: q_scaled = q * sqrt(k),
         # so E = k * sum(q_i*q_j/r) = sum(q_scaled_i * q_scaled_j / r).
-        scaled_charges = charges * torch.sqrt(self.coulomb_constant)
+        coul_const = self.coulomb_constant.to(device=positions.device, dtype=positions.dtype)
+        scaled_charges = charges * torch.sqrt(coul_const)
 
         pme_call_kwargs: dict[str, Any] = {
             "positions": positions,
@@ -291,7 +346,7 @@ class CoulombModule(torch.nn.Module):
             "alpha": alpha,
             "mesh_dimensions": mesh_dimensions,
             "spline_order": self.pme_spline_order,
-            "batch_idx": batch_idx.to(torch.int32),
+            "batch_idx": pme_batch_idx,
             "neighbor_matrix": neighbor_matrix.to(torch.int32),
             "neighbor_matrix_shifts": neighbor_shift_matrix.to(torch.int32),
             "mask_value": positions.shape[0],
@@ -303,9 +358,12 @@ class CoulombModule(torch.nn.Module):
         else:
             pme_out = _particle_mesh_ewald(**pme_call_kwargs)
             atom_energies = pme_out[0] if isinstance(pme_out, tuple) else pme_out
-            per_system_energies = segment_sum(
-                atom_energies.reshape(-1), batch_idx.long(), cell_3d.shape[0]
-            )
+            if is_single:
+                per_system_energies = atom_energies.reshape(-1).sum().reshape(1)
+            else:
+                per_system_energies = segment_sum(
+                    atom_energies.reshape(-1), batch_idx.long(), cell_3d.shape[0]
+                )
         return per_system_energies.to(positions.dtype)
 
 

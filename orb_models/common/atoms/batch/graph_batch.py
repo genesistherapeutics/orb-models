@@ -68,6 +68,9 @@ class AtomGraphs(AbstractAtomBatch):
         _batch_total_n_node: int | None = None,
         _node_batch_index: torch.Tensor | None = None,
         _all_nonperiodic: bool | None = None,
+        _all_periodic: bool | None = None,
+        _gnn_edges_complete: bool | None = None,
+        _neighbor_ptr: torch.Tensor | None = None,
         _max_n_node: int | None = None,
     ):
         """Initialize the AtomGraphs instance."""
@@ -91,8 +94,18 @@ class AtomGraphs(AbstractAtomBatch):
         self.max_num_neighbors = max_num_neighbors
         self.half_supercell = half_supercell
         self._all_nonperiodic = _all_nonperiodic
+        self._all_periodic = _all_periodic
+        self._gnn_edges_complete = _gnn_edges_complete
+        self._neighbor_ptr = _neighbor_ptr
         self._max_n_node = _max_n_node
         self._n_node_id = id(self.n_node)
+        self._pme_wrapped_positions: torch.Tensor | None = None
+        self._precomputed_ref_energy_f64: torch.Tensor | None = None
+        self._precomputed_encoded_nodes: torch.Tensor | None = None
+        self._precomputed_cond_nodes: torch.Tensor | None = None
+        self._cg_recip_grid: object = None
+        self._static_csr_info: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+        self._csr_transpose_cache: tuple[tuple[int, int], torch.Tensor, torch.Tensor] | None = None
 
         # Create an index from n_node, so we can use it instead of
         # repeat_interleave, e.g. tensor[node_batch_index] instead of tensor.repeat_interleave(n_node)
@@ -336,11 +349,19 @@ class AtomGraphs(AbstractAtomBatch):
 
         if self._all_nonperiodic is True:
             vectors = positions[self.receivers] - positions[self.senders]
+        elif cell.shape[0] == 1:
+            # Exact IEEE FP32 linear combination (avoids TF32 10-bit quantization of box lengths in mm/bmm!)
+            shifts = (self.edge_features["unit_shifts"].unsqueeze(-1) * cell[0].unsqueeze(0)).sum(
+                dim=1
+            )
+            vectors = positions[self.receivers] - positions[self.senders] + shifts
         else:
-            unit_shifts = self.edge_features["unit_shifts"].unsqueeze(1)  # (nedges, 1, 3)
-            per_edge_graph_indices = self._get_per_edge_graph_indices()
+            node_bidx = self._get_per_node_graph_indices()
+            per_edge_graph_indices = node_bidx[self.senders]
             cells_repeat = cell[per_edge_graph_indices]  # (nedges, 3, 3)
-            shifts = torch.bmm(unit_shifts, cells_repeat).squeeze(1)  # (nedges, 3)
+            shifts = (self.edge_features["unit_shifts"].unsqueeze(-1) * cells_repeat).sum(
+                dim=1
+            )  # (nedges, 3)
             vectors = positions[self.receivers] - positions[self.senders] + shifts
 
         return DifferentiableGeometry(

@@ -329,6 +329,19 @@ class ScalarNormalizer(torch.nn.Module):
         assert isinstance(online, bool)
         self.online = online
 
+    def _get_cached_sigma(self) -> torch.Tensor:
+        rv = self.bn.running_var
+        assert rv is not None
+        if not self.training:
+            key = (rv.data_ptr(), rv._version, rv.device)
+            cached = self.__dict__.get("_sigma_cache")
+            if cached is not None and cached[0] == key:
+                return cached[1]
+            sigma = torch.sqrt(rv)
+            self.__dict__["_sigma_cache"] = (key, sigma)
+            return sigma
+        return torch.sqrt(rv)
+
     def forward(self, x: torch.Tensor, online: bool | None = None) -> torch.Tensor:
         """Normalize by running mean and std."""
         online = online if online is not None else self.online
@@ -338,15 +351,16 @@ class ScalarNormalizer(torch.nn.Module):
             self.bn(x_reshaped)
 
         mu = self.bn.running_mean  # type: ignore
-        sigma = torch.sqrt(self.bn.running_var)  # type: ignore
-        if sigma < 1e-6:
+        sigma = self._get_cached_sigma()
+        if self.training and sigma < 1e-6:
             raise ValueError("ScalarNormalizer has ~zero std.")
 
         return (x - mu) / sigma  # type: ignore
 
     def inverse(self, x: torch.Tensor) -> torch.Tensor:
         """Reverse the forward normalization."""
-        return x * torch.sqrt(self.bn.running_var) + self.bn.running_mean  # type: ignore
+        sigma = self._get_cached_sigma()
+        return torch.addcmul(self.bn.running_mean, x, sigma)  # type: ignore
 
 
 def get_cutoff(r: torch.Tensor, r_max: float = 6.0) -> torch.Tensor:

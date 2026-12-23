@@ -46,6 +46,9 @@ class AbstractAtomBatch(ABC):
         tags (Optional[torch.Tensor]): An tensor of shape (batch_size,) conaining per-atom tags (like ase).
     """
 
+    _cell_bytes: bytes | None = None
+    _cell_bytes_ver: tuple[int, int] | None = None
+
     def __init__(
         self,
         n_node: torch.Tensor,
@@ -325,7 +328,10 @@ class AbstractAtomBatch(ABC):
         """
         graphs = self.to("cpu")
 
-        atomic_numbers = torch.argmax(graphs.atomic_numbers_embedding.detach(), dim=-1)
+        if "atomic_numbers_embedding" in graphs.node_features:
+            atomic_numbers = torch.argmax(graphs.atomic_numbers_embedding.detach(), dim=-1)
+        else:
+            atomic_numbers = graphs.atomic_numbers.detach()
         atomic_numbers_split = torch.split(atomic_numbers, graphs.n_node.tolist())
         positions_split = torch.split(graphs.positions.detach(), graphs.n_node.tolist())
 
@@ -441,6 +447,20 @@ def map_structure(fn: Callable, batch: AbstractAtomBatch):
         out_kwargs["_node_batch_index"] = mapped["node_batch_index"]
     if "_all_nonperiodic" in constructor_args:
         out_kwargs["_all_nonperiodic"] = getattr(batch, "_all_nonperiodic", None)
+    if "_all_periodic" in constructor_args:
+        out_kwargs["_all_periodic"] = getattr(batch, "_all_periodic", None)
+    if "_gnn_edges_complete" in constructor_args:
+        out_kwargs["_gnn_edges_complete"] = getattr(batch, "_gnn_edges_complete", None)
+    if "_neighbor_ptr" in constructor_args:
+        nptr = getattr(batch, "_neighbor_ptr", None)
+        out_kwargs["_neighbor_ptr"] = fn(nptr) if nptr is not None else None
     if "_max_n_node" in constructor_args:
         out_kwargs["_max_n_node"] = getattr(batch, "_max_n_node", None)
-    return type(batch)(**out_kwargs)
+    out = type(batch)(**out_kwargs)
+    cell_bytes = getattr(batch, "_cell_bytes", None)
+    if cell_bytes is not None and out.system_features and "cell" in out.system_features:
+        new_cell = out.system_features["cell"]
+        if new_cell.dtype == torch.float32:
+            out._cell_bytes = cell_bytes
+            out._cell_bytes_ver = (id(new_cell), new_cell._version)
+    return out

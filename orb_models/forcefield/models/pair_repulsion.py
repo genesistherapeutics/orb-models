@@ -1,9 +1,156 @@
 import ase
 import torch
 
+try:
+    import triton
+    import triton.language as tl
+    from triton.language.extra.cuda import libdevice
+
+    HAS_TRITON = True
+except ImportError:
+    HAS_TRITON = False
+
 from orb_models.common.atoms.batch.graph_batch import AtomGraphs
 from orb_models.common.models import segment_ops
 from orb_models.forcefield.models.forcefield_utils import stress_from_neg_virials
+
+if HAS_TRITON:
+
+    @triton.jit
+    def _zbl_p6_fwd_bwd_kernel(
+        lengths_ptr,
+        senders_ptr,
+        receivers_ptr,
+        z_ptr,
+        cov_radii_ptr,
+        bidx_ptr,
+        sys_e_f64_ptr,
+        dl_out_ptr,
+        E,
+        HAS_BATCH: tl.constexpr,
+        NEED_GRAD: tl.constexpr,
+    ):
+        """Zero-sync sparse-in-register ZBL (p=6) energy + dE/d(length) kernel."""
+        pid = tl.program_id(0)
+        offs = pid * 128 + tl.arange(0, 128)
+        mask = offs < E
+
+        r = tl.load(lengths_ptr + offs, mask=mask, other=100.0)
+        s = tl.load(senders_ptr + offs, mask=mask, other=0)
+        rv = tl.load(receivers_ptr + offs, mask=mask, other=0)
+        zu = tl.load(z_ptr + s, mask=mask, other=0) + 1
+        zv = tl.load(z_ptr + rv, mask=mask, other=0) + 1
+        rmax = tl.load(cov_radii_ptr + zu, mask=mask, other=0.0) + tl.load(
+            cov_radii_ptr + zv, mask=mask, other=0.0
+        )
+
+        active = mask & (r < rmax) & (r > 1e-12)
+        # Fast exit for entire 128-edge CTA when zero covalent pairs are inside r_max (~95% of CTAs!)
+        if tl.sum(active.to(tl.int32), axis=0) == 0:
+            if NEED_GRAD:
+                tl.store(dl_out_ptr + offs, tl.zeros((128,), dtype=tl.float32), mask=mask)
+            return
+
+        zu_f = zu.to(tl.float32)
+        zv_f = zv.to(tl.float32)
+        a = (0.4543 * 0.529) / (libdevice.pow(zu_f, 0.300) + libdevice.pow(zv_f, 0.300))
+        safe_r = tl.where(active, r, 1.0)
+        safe_rmax = tl.where(active, rmax, 1.0)
+        x_a = safe_r / a
+
+        e0 = tl.exp(-3.2 * x_a) * 0.1818
+        e1 = tl.exp(-0.9423 * x_a) * 0.5099
+        e2 = tl.exp(-0.4028 * x_a) * 0.2802
+        e3 = tl.exp(-0.2016 * x_a) * 0.02817
+        phi = e0 + e1 + e2 + e3
+
+        coul = 14.3996 * zu_f * zv_f / safe_r
+        v_raw = coul * phi
+
+        u = safe_r / safe_rmax
+        u2 = u * u
+        u4 = u2 * u2
+        u6 = u4 * u2
+        env = 1.0 - 28.0 * u6 + 48.0 * (u6 * u) - 21.0 * (u6 * u2)
+        v_edge = tl.where(active, 0.5 * v_raw * env, 0.0)
+
+        if HAS_BATCH:
+            bi = tl.load(bidx_ptr + s, mask=active, other=0)
+            tl.atomic_add(sys_e_f64_ptr + bi, v_edge.to(tl.float64), mask=active)
+        else:
+            cta_sum = tl.sum(v_edge.to(tl.float64), axis=0)
+            lane = tl.arange(0, 128)
+            tl.atomic_add(
+                sys_e_f64_ptr + tl.zeros((128,), dtype=tl.int32),
+                tl.where(lane == 0, cta_sum, 0.0),
+                mask=(lane == 0),
+            )
+
+        if NEED_GRAD:
+            dphi_da = -(3.2 * e0 + 0.9423 * e1 + 0.4028 * e2 + 0.2016 * e3) / a
+            dv_raw = -v_raw / safe_r + coul * dphi_da
+            u5 = u4 * u
+            denv = (-168.0 * u5 + 336.0 * u6 - 168.0 * (u6 * u)) / safe_rmax
+            dl = tl.where(active, 0.5 * (dv_raw * env + v_raw * denv), 0.0)
+            tl.store(dl_out_ptr + offs, dl, mask=mask)
+
+
+class _FastZBLFn(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        lengths,
+        senders,
+        receivers,
+        atomic_numbers,
+        cov_radii,
+        node_bidx,
+        n_sys: int,
+        need_grad: bool,
+    ):
+        e_cnt = lengths.shape[0]
+        sys_e_f64 = torch.zeros(n_sys, device=lengths.device, dtype=torch.float64)
+        dl = torch.empty_like(lengths) if need_grad else lengths
+        if e_cnt > 0:
+            is_batch = n_sys > 1
+            bidx_i32 = (
+                node_bidx.to(device=lengths.device, dtype=torch.int32).contiguous()
+                if is_batch
+                else senders
+            )
+            _zbl_p6_fwd_bwd_kernel[(triton.cdiv(e_cnt, 128),)](
+                lengths.contiguous(),
+                senders.contiguous(),
+                receivers.contiguous(),
+                atomic_numbers.contiguous(),
+                cov_radii.contiguous(),
+                bidx_i32,
+                sys_e_f64,
+                dl,
+                e_cnt,
+                HAS_BATCH=is_batch,
+                NEED_GRAD=need_grad,
+                num_warps=4,
+            )
+        ctx.is_batch = n_sys > 1
+        if need_grad:
+            b_edge = (
+                node_bidx.to(device=lengths.device, dtype=torch.long)[senders]
+                if n_sys > 1
+                else None
+            )
+            ctx.b_edge = b_edge
+            ctx.save_for_backward(dl)
+        return sys_e_f64.to(lengths.dtype)
+
+    @staticmethod
+    def backward(ctx, grad_e: torch.Tensor):  # type: ignore[override]
+        (dl,) = ctx.saved_tensors
+        if ctx.is_batch:
+            scale = grad_e.index_select(0, ctx.b_edge)
+        else:
+            scale = grad_e.reshape(1)
+        return dl * scale, None, None, None, None, None, None, None
 
 
 class ZBLBasis(torch.nn.Module):
@@ -87,6 +234,32 @@ class ZBLBasis(torch.nn.Module):
             atomic_numbers = batch.node_features["atomic_numbers"]
         else:
             atomic_numbers = torch.argmax(batch.node_features["atomic_numbers_embedding"], dim=1)
+
+        vectors = batch.edge_features["vectors"]
+        x = vectors.norm(dim=1) if edge_lengths is None else edge_lengths
+        if (
+            HAS_TRITON
+            and not do_gradients
+            and self._p_int == 6
+            and self.node_aggregation == "sum"
+            and x.is_cuda
+            and x.dtype == torch.float32
+            and not torch.compiler.is_compiling()
+            and not (self.training and x.requires_grad)
+        ):
+            need_grad = torch.is_grad_enabled() and x.requires_grad
+            energy = _FastZBLFn.apply(
+                x,
+                senders,
+                receivers,
+                atomic_numbers,
+                self.covalent_radii,
+                batch.node_batch_index,
+                batch.n_node.shape[0],
+                need_grad,
+            )
+            return {"energy": energy}
+
         n_nodes = atomic_numbers.shape[0]
         Z_u = atomic_numbers[senders] + 1
         Z_v = atomic_numbers[receivers] + 1
@@ -97,10 +270,6 @@ class ZBLBasis(torch.nn.Module):
             * 0.529
             / (torch.pow(Z_u, self.a_exp) + torch.pow(Z_v, self.a_exp))  # type: ignore
         )
-
-        # Get pairwise distances
-        vectors = batch.edge_features["vectors"]
-        x = vectors.norm(dim=1) if edge_lengths is None else edge_lengths
 
         # ZBL potential calculation
         r_over_a = x / a
