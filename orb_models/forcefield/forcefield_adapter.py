@@ -84,6 +84,7 @@ class ForcefieldAtomsAdapter(AbstractAtomsAdapter):
         output_dtype: torch.dtype | None = None,
         graph_construction_dtype: torch.dtype | None = None,
         system_id: int | None = None,
+        omit_one_hot: bool = False,
     ) -> AtomGraphs:
         """Convert an ase.Atoms object into our internal AtomGraphs format, ready for use in a model.
 
@@ -110,25 +111,175 @@ class ForcefieldAtomsAdapter(AbstractAtomsAdapter):
         )
         self._validate_inputs(atoms, output_dtype)
 
+        resolved_device = get_device(device)
+        out_device = torch.device("cpu") if device is None else resolved_device
+        max_num_neighbors = max_num_neighbors or self.max_num_neighbors
+        assert self.radius is not None, "radius must be set"
+        assert max_num_neighbors is not None, "max_num_neighbors must be set"
+
+        info = atoms.info
+        is_simple_single = (
+            system_id is None
+            and not atoms.constraints
+            and "node_features" not in info
+            and "edge_features" not in info
+            and "graph_features" not in info
+            and "node_targets" not in info
+            and "edge_targets" not in info
+            and "graph_targets" not in info
+        )
+        if is_simple_single and edge_method in (None, "knn_alchemi"):
+            n_atoms = len(atoms)
+            np_float = np.float64 if output_dtype == torch.float64 else np.float32
+            pos_f64 = np.asarray(atoms.positions, dtype=np.float64)
+            cell_f64 = np.asarray(atoms.cell.array, dtype=np.float64)
+            pbc_bool = tuple(bool(x) for x in atoms._pbc)
+            all_pbc = all(pbc_bool)
+            no_pbc = not any(pbc_bool)
+
+            if wrap and all_pbc and np.any(cell_f64 != 0.0):
+                # Wrap in float64 before float32 cast so large unwrapped MD coordinates
+                # retain sub-femtometer precision (matches map_to_pbc_cell).
+                frac = np.linalg.solve(cell_f64.T, pos_f64.T).T % 1.0
+                frac[np.isclose(frac, 1.0, rtol=1e-12, atol=1e-12)] = 0.0
+                pos_f64 = frac @ cell_f64
+
+            pos_np = pos_f64.astype(np_float, copy=False)
+            cell_np = cell_f64.astype(np_float, copy=False)
+            positions = torch.from_numpy(pos_np).to(device=resolved_device, dtype=output_dtype)
+            cell = torch.from_numpy(cell_np).to(device=resolved_device, dtype=output_dtype)
+            pbc = torch.tensor(pbc_bool, dtype=torch.bool, device=resolved_device)
+
+            if wrap and any(pbc_bool) and not all_pbc:
+                positions = feat_utils.map_to_pbc_cell(positions, cell, pbc)
+
+            pos_graph = (
+                positions
+                if graph_construction_dtype == output_dtype
+                else positions.to(dtype=graph_construction_dtype)
+            )
+            cell_graph = (
+                cell
+                if graph_construction_dtype == output_dtype
+                else cell.to(dtype=graph_construction_dtype)
+            )
+            edge_index, edge_vectors, unit_shifts, neighbor_ptr, edges_complete = (
+                graph_feat.compute_pbc_radius_graph(  # type: ignore[misc]
+                    positions=pos_graph,
+                    cell=cell_graph,
+                    pbc=pbc,
+                    radius=self.radius,
+                    max_number_neighbors=max_num_neighbors,
+                    edge_method=edge_method,
+                    half_supercell=half_supercell,
+                    float_dtype=graph_construction_dtype,
+                    device=resolved_device,
+                    return_csr_info=True,
+                )
+            )
+            if edge_vectors.dtype != output_dtype:
+                edge_vectors = edge_vectors.to(dtype=output_dtype)
+            if unit_shifts.dtype != output_dtype:
+                unit_shifts = unit_shifts.to(dtype=output_dtype)
+
+            senders, receivers = edge_index[0], edge_index[1]
+            atomic_numbers = torch.from_numpy(np.asarray(atoms.numbers, dtype=np.int64)).to(
+                device=resolved_device
+            )
+            node_feats: dict[str, torch.Tensor] = {
+                "positions": positions,
+                "atomic_numbers": atomic_numbers,
+                "atom_identity": torch.arange(n_atoms, dtype=torch.long, device=resolved_device),
+            }
+            if not omit_one_hot:
+                node_feats["atomic_numbers_embedding"] = torch.nn.functional.one_hot(
+                    atomic_numbers, num_classes=118
+                ).to(dtype=output_dtype)
+
+            edge_feats = {
+                "vectors": edge_vectors,
+                "unit_shifts": unit_shifts,
+            }
+            cell_3d = cell.unsqueeze(0)
+            graph_feats: dict[str, torch.Tensor] = {
+                "cell": cell_3d,
+                "pbc": pbc.unsqueeze(0),
+            }
+            if "charge" in info or "spin" in info:
+                assert "charge" in info and "spin" in info, (
+                    "Charge and spin must be present together"
+                )
+                chg, spin = info["charge"], info["spin"]
+                assert isinstance(chg, float | int), "Charge must be a float or int"
+                assert isinstance(spin, float | int), "Spin must be a float or int"
+                cs_t = torch.tensor([chg, spin], dtype=output_dtype, device=resolved_device)
+                graph_feats["total_charge"] = cs_t[0:1]
+                graph_feats["spin_multiplicity"] = cs_t[1:2]
+
+            raw_tags = atoms.arrays.get("tags")
+            if raw_tags is not None:
+                tags = torch.from_numpy(np.asarray(raw_tags)).to(
+                    device=resolved_device, dtype=output_dtype
+                )
+            else:
+                tags = positions.new_zeros((n_atoms,))
+
+            n_node = torch.tensor([n_atoms], dtype=torch.long, device=resolved_device)
+            n_edge = torch.tensor([senders.shape[0]], dtype=torch.long, device=resolved_device)
+            node_batch_index = torch.zeros(n_atoms, dtype=torch.int64, device=resolved_device)
+            max_num_neighbors_t = torch.tensor(
+                [max_num_neighbors], dtype=torch.long, device=resolved_device
+            )
+            out_graph = AtomGraphs(
+                senders=senders,
+                receivers=receivers,
+                n_node=n_node,
+                n_edge=n_edge,
+                node_features=node_feats,
+                edge_features=edge_feats,
+                system_features=graph_feats,
+                node_targets={},
+                edge_targets={},
+                system_targets={},
+                fix_atoms=None,
+                tags=tags,
+                radius=self.radius,
+                max_num_neighbors=max_num_neighbors_t,
+                system_id=None,
+                _batch_total_n_node=n_atoms,
+                _node_batch_index=node_batch_index,
+                _all_nonperiodic=(True if no_pbc else None),
+                _all_periodic=(True if all_pbc else None),
+                _gnn_edges_complete=edges_complete,
+                _neighbor_ptr=neighbor_ptr,
+                _max_n_node=n_atoms,
+            )
+            if output_dtype == torch.float32:
+                out_graph._cell_bytes = cell_np.tobytes()
+                out_graph._cell_bytes_ver = (id(cell_3d), cell_3d._version)
+            if out_device != resolved_device:
+                return out_graph.to(device=out_device)
+            return out_graph
+
         positions = torch.from_numpy(atoms.positions)
         cell = torch.from_numpy(atoms.cell.array)
         pbc = torch.from_numpy(atoms.pbc)
         if wrap:
             positions = feat_utils.map_to_pbc_cell(positions, cell, pbc)
 
-        max_num_neighbors = max_num_neighbors or self.max_num_neighbors
-        assert self.radius is not None, "radius must be set"
-        assert max_num_neighbors is not None, "max_num_neighbors must be set"
-        edge_index, edge_vectors, unit_shifts = graph_feat.compute_pbc_radius_graph(
-            positions=positions,
-            cell=cell,
-            pbc=pbc,
-            radius=self.radius,
-            max_number_neighbors=max_num_neighbors,
-            edge_method=edge_method,
-            half_supercell=half_supercell,
-            float_dtype=graph_construction_dtype,
-            device=device,
+        edge_index, edge_vectors, unit_shifts, neighbor_ptr, edges_complete = (
+            graph_feat.compute_pbc_radius_graph(  # type: ignore[misc]
+                positions=positions,
+                cell=cell,
+                pbc=pbc,
+                radius=self.radius,
+                max_number_neighbors=max_num_neighbors,
+                edge_method=edge_method,
+                half_supercell=half_supercell,
+                float_dtype=graph_construction_dtype,
+                device=device,
+                return_csr_info=True,
+            )
         )
         senders, receivers = edge_index[0], edge_index[1]
 
@@ -174,6 +325,9 @@ class ForcefieldAtomsAdapter(AbstractAtomsAdapter):
             radius=self.radius,
             max_num_neighbors=torch.tensor([max_num_neighbors]),
             system_id=(torch.LongTensor([system_id]) if system_id is not None else system_id),
+            _all_periodic=(True if bool(pbc.all().item()) else None),
+            _gnn_edges_complete=edges_complete,
+            _neighbor_ptr=neighbor_ptr,
         ).to(device=device, dtype=output_dtype)
 
     @override
@@ -218,6 +372,7 @@ class ForcefieldAtomsAdapter(AbstractAtomsAdapter):
                 device=device,
                 output_dtype=output_dtype,
                 graph_construction_dtype=graph_construction_dtype,
+                omit_one_hot=omit_one_hot,
             )
 
         output_dtype = torch.get_default_dtype() if output_dtype is None else output_dtype
@@ -420,6 +575,8 @@ class ForcefieldAtomsAdapter(AbstractAtomsAdapter):
             edge_vectors,
             unit_shifts,
             batch_num_edges,
+            neighbor_ptr,
+            edges_complete,
         ) = graph_feat.batch_compute_pbc_radius_graph(
             positions=positions.contiguous(),
             cells=cells,
@@ -430,12 +587,19 @@ class ForcefieldAtomsAdapter(AbstractAtomsAdapter):
             node_batch_index=node_batch_index,
             edge_method=edge_method,
             device=resolved_device,
+            return_csr_info=True,
         )
         senders = edge_index[0].long()
         receivers = edge_index[1].long()
 
         atomic_numbers = torch.cat(all_atomic_numbers, dim=0)
-        atomic_numbers_embedding = torch.cat(all_atomic_numbers_embedding, dim=0)
+        node_feats = {
+            "positions": positions,
+            "atomic_numbers": atomic_numbers,
+            "atom_identity": torch.cat([torch.arange(n, dtype=torch.long) for n in n_atoms], dim=0),
+        }
+        if not omit_one_hot:
+            node_feats["atomic_numbers_embedding"] = torch.cat(all_atomic_numbers_embedding, dim=0)
 
         # Concatenate fix_atoms: None if no system has constraints
         if any(f is not None for f in all_fix_atoms):
@@ -451,12 +615,6 @@ class ForcefieldAtomsAdapter(AbstractAtomsAdapter):
 
         tags = torch.cat(all_tags, dim=0)
 
-        node_feats = {
-            "positions": positions,
-            "atomic_numbers": atomic_numbers,
-            "atomic_numbers_embedding": atomic_numbers_embedding,
-            "atom_identity": torch.cat([torch.arange(n, dtype=torch.long) for n in n_atoms], dim=0),
-        }
         edge_feats = {
             "vectors": edge_vectors,
             "unit_shifts": unit_shifts.to(dtype=output_dtype),
@@ -505,6 +663,11 @@ class ForcefieldAtomsAdapter(AbstractAtomsAdapter):
             tags=tags,
             radius=self.radius,
             max_num_neighbors=max_num_neighbors_tensor,
+            _batch_total_n_node=sum(n_atoms),
+            _node_batch_index=node_batch_index,
+            _all_periodic=(True if bool(pbcs.all().item()) else None),
+            _gnn_edges_complete=edges_complete,
+            _neighbor_ptr=neighbor_ptr,
         ).to(device=resolved_device, dtype=output_dtype)
 
     def from_torchsim_state(

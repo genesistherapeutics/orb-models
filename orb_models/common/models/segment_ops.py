@@ -37,6 +37,13 @@ def aggregate_nodes(
         https://docs.nvidia.com/cuda/cublas/index.html#cublasApi_reproducibility"""
         os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
         torch.use_deterministic_algorithms(True)
+    if count == 1 and not deterministic and tensor.shape[0] > 0:
+        if reduction == "sum":
+            return tensor.sum(dim=0, keepdim=True)
+        if reduction == "mean":
+            return tensor.mean(dim=0, keepdim=True)
+        if reduction == "max":
+            return tensor.amax(dim=0, keepdim=True)
     if (
         node_batch_index is not None
         and node_batch_index.device == device

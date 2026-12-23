@@ -16,6 +16,7 @@ from orb_models.common.models.angular import SphericalHarmonics, UnitVector
 from orb_models.common.models.embedding import AtomEmbedding, AtomEmbeddingBag
 from orb_models.common.models.fast_ops import (
     gated_dual_scatter_cat,
+    try_fused_bessel_sh_outer_cutoff,
     try_fused_edge_mlp,
     try_fused_mlp_and_norm,
 )
@@ -86,20 +87,21 @@ class Encoder(nn.Module):
         )
 
     def forward(
-        self, node_features: torch.Tensor, edge_features: torch.Tensor
+        self,
+        node_features: torch.Tensor,
+        edge_features: torch.Tensor,
+        *,
+        precomputed_nodes: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Forward pass to encode node and edge features.
-
-        Args:
-            node_features: Input node features tensor
-            edge_features: Input edge features tensor
-
-        Returns:
-            Tuple of (encoded_nodes, encoded_edges)
-        """
-        encoded_nodes = try_fused_mlp_and_norm(self._node_fn, node_features, training=self.training)
-        if encoded_nodes is None:
-            encoded_nodes = self._node_fn(node_features)
+        """Forward pass to encode node and edge features."""
+        if precomputed_nodes is not None:
+            encoded_nodes = precomputed_nodes
+        else:
+            encoded_nodes = try_fused_mlp_and_norm(
+                self._node_fn, node_features, training=self.training
+            )
+            if encoded_nodes is None:
+                encoded_nodes = self._node_fn(node_features)
         encoded_edges = try_fused_mlp_and_norm(self._edge_fn, edge_features, training=self.training)
         if encoded_edges is None:
             encoded_edges = self._edge_fn(edge_features)
@@ -223,10 +225,17 @@ class AttentionInteractionNetwork(nn.Module):
         nodes: torch.Tensor,
         senders: torch.Tensor,
         receivers: torch.Tensor,
+        csr_info: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Run _edge_mlp using node-first projection when applicable."""
         updated = try_fused_edge_mlp(
-            self._edge_mlp, edges, nodes, senders, receivers, training=self.training
+            self._edge_mlp,
+            edges,
+            nodes,
+            senders,
+            receivers,
+            training=self.training,
+            csr_info=csr_info,
         )
         if updated is not None:
             return updated
@@ -264,6 +273,7 @@ class AttentionInteractionNetwork(nn.Module):
         cond_nodes: torch.Tensor | None = None,
         cond_edges: torch.Tensor | None = None,
         node_batch_index: torch.Tensor | None = None,
+        csr_info: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run interaction network forward pass.
 
@@ -283,11 +293,13 @@ class AttentionInteractionNetwork(nn.Module):
         # Condition on nodes (project at system level first if cond_nodes is [B, D])
         if cond_nodes is not None and self._node_cond != "none":
             proj_cond = self._cond_node_proj(cond_nodes)
-            if proj_cond.shape[0] != nodes.shape[0] and node_batch_index is not None:
-                proj_cond = proj_cond[node_batch_index]
             if self._node_cond == "additive":
+                if proj_cond.shape[0] != nodes.shape[0] and proj_cond.shape[0] != 1 and node_batch_index is not None:
+                    proj_cond = proj_cond[node_batch_index]
                 nodes = nodes + proj_cond
             elif self._node_cond == "concatenative":
+                if proj_cond.shape[0] != nodes.shape[0] and node_batch_index is not None:
+                    proj_cond = proj_cond[node_batch_index]
                 nodes = torch.cat([nodes, proj_cond], dim=-1)
 
         # Condition on edges
@@ -327,7 +339,9 @@ class AttentionInteractionNetwork(nn.Module):
             node_features = torch.cat([nodes, received_attributes, sent_attributes], dim=1)
         else:
             attn_logits = self._combined_attn_logits(edges)
-            updated_edges = self._algebraic_edge_mlp(edges, nodes, senders, receivers)
+            updated_edges = self._algebraic_edge_mlp(
+                edges, nodes, senders, receivers, csr_info=csr_info
+            )
             node_features = gated_dual_scatter_cat(
                 nodes,
                 updated_edges,
@@ -336,6 +350,7 @@ class AttentionInteractionNetwork(nn.Module):
                 senders,
                 receivers,
                 training=self.training,
+                csr_info=csr_info,
             )
 
         updated_nodes = try_fused_mlp_and_norm(
@@ -573,15 +588,36 @@ class MoleculeGNS(base.ModelMixin):
             Dictionary containing node_features, edge_features, and (when decode=True) pred.
         """
         vectors = batch.edge_features["vectors"]
-        lengths = vectors.norm(dim=1)
-        cutoff = get_cutoff(lengths)
-
-        # Featurize inputs
-        edge_features = self.featurize_edges(batch, lengths=lengths, cutoff=cutoff)
-        node_features = self.featurize_nodes(batch)
+        fused_edge_out = None
+        if self.outer_product_with_cutoff and not [
+            k for k in self.edge_feature_names if k != "feat"
+        ]:
+            fused_edge_out = try_fused_bessel_sh_outer_cutoff(
+                vectors,
+                self.rbf_transform,
+                self.angular_transform,
+                training=self.training,
+            )
+        if fused_edge_out is not None:
+            edge_features, lengths, cutoff = fused_edge_out
+        else:
+            lengths = vectors.norm(dim=1)
+            cutoff = get_cutoff(lengths)
+            edge_features = self.featurize_edges(batch, lengths=lengths, cutoff=cutoff)
+        precomputed_nodes = (
+            getattr(batch, "_precomputed_encoded_nodes", None) if not self.training else None
+        )
+        node_features = edge_features if precomputed_nodes is not None else self.featurize_nodes(batch)
         node_batch_index = None
         if self.conditioner is not None:
-            if (
+            precomputed_cond = (
+                getattr(batch, "_precomputed_cond_nodes", None) if not self.training else None
+            )
+            if precomputed_cond is not None:
+                cond_nodes = precomputed_cond
+                cond_edges = None
+                node_batch_index = batch.node_batch_index.to(device=edge_features.device)
+            elif (
                 isinstance(self.conditioner, ChargeSpinConditioner)
                 and self.conditioner.emits_node_embs
                 and not self.conditioner.emits_edge_embs
@@ -594,8 +630,21 @@ class MoleculeGNS(base.ModelMixin):
         else:
             cond_nodes, cond_edges = None, None
 
+        csr_info = None
+        if (
+            not self.training
+            and edge_features.is_cuda
+            and getattr(batch, "_neighbor_ptr", None) is not None
+            and not torch.compiler.is_compiling()
+        ):
+            from orb_models.forcefield.inference._md_fast_state import ensure_batch_csr_transpose
+
+            csr_info = ensure_batch_csr_transpose(batch)
+
         # Encode
-        nodes, edges = self._encoder(node_features, edge_features)
+        nodes, edges = self._encoder(
+            node_features, edge_features, precomputed_nodes=precomputed_nodes
+        )
 
         # Process through interaction networks
         for gnn in self.gnn_stacks:
@@ -608,6 +657,7 @@ class MoleculeGNS(base.ModelMixin):
                 cond_nodes=cond_nodes,
                 cond_edges=cond_edges,
                 node_batch_index=node_batch_index,
+                csr_info=csr_info,
             )
 
         out: dict[str, torch.Tensor] = {

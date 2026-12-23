@@ -546,7 +546,10 @@ def compute_pbc_radius_graph(
     device: torch.device | str | int | None = None,
     half_supercell: bool | None = None,
     float_dtype: torch.dtype = torch.float32,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    return_csr_info: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | tuple[
+    torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, bool
+]:
     """Computes graph edges within a max radius and num_neighbors, accounting for periodic-boundary conditions.
 
     Args:
@@ -588,8 +591,8 @@ def compute_pbc_radius_graph(
     pbc = pbc.to(device=device)
 
     if edge_method == "knn_alchemi":
-        neighbor_matrix, num_neighbors, neighbor_shift_matrix = (
-            _compute_neighbor_list_with_fallback(
+        neighbor_matrix, num_neighbors, neighbor_shift_matrix, max_obs = (
+            _compute_neighbor_list_with_fallback_and_max(
                 positions=positions,
                 cell=cell,
                 pbc=pbc,
@@ -597,8 +600,9 @@ def compute_pbc_radius_graph(
                 fill_value=-1,
             )
         )
-        if max_number_neighbors != -1:
-            # Select k nearest neighbors
+        edges_complete = True
+        if max_number_neighbors != -1 and max_obs > max_number_neighbors:
+            edges_complete = False
             neighbor_matrix, num_neighbors, neighbor_shift_matrix = (
                 select_k_neighbors_from_alchemi_neighbor_matrix(
                     positions=positions,
@@ -617,11 +621,15 @@ def compute_pbc_radius_graph(
             neighbor_shift_matrix=neighbor_shift_matrix,
             fill_value=-1,
         )
-        cartesian_shifts = unit_shifts.to(cell.dtype).mm(cell)
+        cartesian_shifts = (unit_shifts.to(cell.dtype).unsqueeze(-1) * cell.unsqueeze(0)).sum(
+            dim=1
+        )
         senders, receivers = edges
         vectors = positions[receivers] - positions[senders] + cartesian_shifts
         edges = torch.stack((senders, receivers), dim=0)
 
+        if return_csr_info:
+            return edges.long(), vectors, unit_shifts.to(float_dtype), neighbor_ptr, edges_complete
         return edges.long(), vectors, unit_shifts.to(float_dtype)
 
     half_supercell = len(positions) >= 5_000 if half_supercell is None else half_supercell
@@ -689,6 +697,14 @@ def compute_pbc_radius_graph(
         receivers = supercell_receivers % natoms  # map to central cell
         per_edge_integer_offsets = integer_offsets[supercell_receivers // natoms]  # (n_edges, 3)
 
+    if return_csr_info:
+        return (
+            torch.stack((senders, receivers), dim=0),
+            vectors,
+            per_edge_integer_offsets,
+            None,
+            False,
+        )
     return torch.stack((senders, receivers), dim=0), vectors, per_edge_integer_offsets
 
 
@@ -715,7 +731,7 @@ def _setup_neighborlist(
     return edge_method, is_periodic, device
 
 
-def _compute_neighbor_list_with_fallback(
+def _compute_neighbor_list_with_fallback_and_max(
     positions: torch.Tensor,
     cell: torch.Tensor,
     pbc: torch.Tensor,
@@ -726,22 +742,13 @@ def _compute_neighbor_list_with_fallback(
     fallback_atomic_density: float = 0.35 * 5,
     fill_value: int | None = None,
     wrap_positions: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Compute neighbor list with automatic fallback if initial estimate is too low.
-
-    Estimates max neighbors based on atomic density, using less conservative defaults than alchemiops.
-    With default settings, a 6.0 Å radius allows up to 320 neighbors (~2.6x the estimated 120), which
-    suffices for most cases. If the system is very dense, underestimating max neighbors causes silent
-    truncation of random neighbors, so we fallback to a higher atomic density.
-
-    See: https://nvidia.github.io/nvalchemi-toolkit-ops/modules/warp/neighbors.html#nvalchemiops.neighbors.neighbor_utils.estimate_max_neighbors
-    """
-
-    # nvalchemiops produces incorrect results when pbc has shape (3,) for batched inputs
-    # so we expand it to (n_systems, 3). We can remove this once it's fixed.
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
+    """Compute neighbor list with fallback and return observed max neighbor count."""
     n_systems = cell.shape[0] if cell.dim() == 3 else 1
     pbc = pbc.view(-1, 3).expand(n_systems, 3).contiguous()
 
+    max_obs = 0
+    max_num_neighbors_alchemi = 0
     for atomic_density in [initial_atomic_density, fallback_atomic_density]:
         max_num_neighbors_alchemi = estimate_max_neighbors(cutoff, atomic_density=atomic_density)
         neighbor_matrix, num_neighbors, neighbor_shift_matrix = nva_neighbor_list(
@@ -755,13 +762,44 @@ def _compute_neighbor_list_with_fallback(
             max_neighbors=max_num_neighbors_alchemi,
             wrap_positions=wrap_positions,
         )
-        if max_num_neighbors_alchemi >= num_neighbors.max().item():
-            return neighbor_matrix, num_neighbors, neighbor_shift_matrix
+        max_obs = int(num_neighbors.max().item()) if num_neighbors.numel() > 0 else 0
+        if max_num_neighbors_alchemi >= max_obs:
+            return neighbor_matrix, num_neighbors, neighbor_shift_matrix, max_obs
 
     raise RuntimeError(
         f"max_num_neighbors_alchemi ({max_num_neighbors_alchemi}) is insufficient even with higher "
-        f"atomic density={fallback_atomic_density}. Observed max neighbors: {num_neighbors.max().item()}"
+        f"atomic density={fallback_atomic_density}. Observed max neighbors: {max_obs}"
     )
+
+
+def _compute_neighbor_list_with_fallback(
+    positions: torch.Tensor,
+    cell: torch.Tensor,
+    pbc: torch.Tensor,
+    cutoff: float,
+    batch_idx: torch.Tensor | None = None,
+    batch_ptr: torch.Tensor | None = None,
+    initial_atomic_density: float = 0.35,
+    fallback_atomic_density: float = 0.35 * 5,
+    fill_value: int | None = None,
+    wrap_positions: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute neighbor list with automatic fallback if initial estimate is too low."""
+    neighbor_matrix, num_neighbors, neighbor_shift_matrix, _ = (
+        _compute_neighbor_list_with_fallback_and_max(
+            positions=positions,
+            cell=cell,
+            pbc=pbc,
+            cutoff=cutoff,
+            batch_idx=batch_idx,
+            batch_ptr=batch_ptr,
+            initial_atomic_density=initial_atomic_density,
+            fallback_atomic_density=fallback_atomic_density,
+            fill_value=fill_value,
+            wrap_positions=wrap_positions,
+        )
+    )
+    return neighbor_matrix, num_neighbors, neighbor_shift_matrix
 
 
 def batch_compute_nonperiodic_radius_graph(
@@ -809,6 +847,7 @@ def batch_compute_pbc_radius_graph(
     half_supercell: bool | None = None,
     device: torch.device | str | int | None = None,
     float_dtype: torch.dtype = torch.float32,
+    return_csr_info: bool = False,
 ):
     """Computes edges within a max radius and num_neighbors, accounting for periodic-boundary conditions.
 
@@ -861,8 +900,8 @@ def batch_compute_pbc_radius_graph(
             [torch.zeros(1, dtype=n_node.dtype, device=n_node.device), n_node.cumsum(0)]
         ).to(torch.int32)  # nvalchemiops requires int32
 
-        neighbor_matrix, num_neighbors, neighbor_shift_matrix = (
-            _compute_neighbor_list_with_fallback(
+        neighbor_matrix, num_neighbors, neighbor_shift_matrix, max_obs = (
+            _compute_neighbor_list_with_fallback_and_max(
                 positions=positions,
                 cell=cells,
                 pbc=pbcs,
@@ -871,8 +910,10 @@ def batch_compute_pbc_radius_graph(
                 fill_value=-1,
             )
         )
-        if max_number_neighbors.item() != -1:
-            # Select k nearest neighbors
+        max_k = int(max_number_neighbors.item())
+        edges_complete = True
+        if max_k != -1 and max_obs > max_k:
+            edges_complete = False
             neighbor_matrix, num_neighbors, neighbor_shift_matrix = (
                 select_k_neighbors_from_alchemi_neighbor_matrix(
                     positions=positions,
@@ -880,7 +921,7 @@ def batch_compute_pbc_radius_graph(
                     neighbor_matrix=neighbor_matrix,
                     num_neighbors=num_neighbors,
                     neighbor_shift_matrix=neighbor_shift_matrix,
-                    max_number_neighbors=int(max_number_neighbors.item()),
+                    max_number_neighbors=max_k,
                     fill_value=-1,
                 )
             )
@@ -892,15 +933,23 @@ def batch_compute_pbc_radius_graph(
             fill_value=-1,
         )
         num_neighbors = neighbor_ptr[1:] - neighbor_ptr[:-1]
-        cartesian_shifts = torch.einsum(
-            "ni,nij->nj",
-            unit_shifts.to(cells_batched.dtype),
-            cells_batched.repeat_interleave(num_neighbors, 0),
-        )
         senders, receivers = edges
+        if cells.shape[0] == 1:
+            cartesian_shifts = (
+                unit_shifts.to(cells.dtype).unsqueeze(-1) * cells[0].unsqueeze(0)
+            ).sum(dim=1)
+        else:
+            edge_cells = cells[node_batch_index[senders.long()]]
+            cartesian_shifts = (unit_shifts.to(cells.dtype).unsqueeze(-1) * edge_cells).sum(
+                dim=1
+            )
         vectors = positions[receivers] - positions[senders] + cartesian_shifts
-        n_edges = aggregate_nodes(num_neighbors, n_node, "sum")
+        n_edges = aggregate_nodes(
+            num_neighbors, n_node, "sum", node_batch_index=node_batch_index
+        )
 
+        if return_csr_info:
+            return edges, vectors, unit_shifts, n_edges, neighbor_ptr, edges_complete
         return edges, vectors, unit_shifts, n_edges
 
     all_edges = []
@@ -941,4 +990,6 @@ def batch_compute_pbc_radius_graph(
     all_unit_shifts = torch.cat(all_unit_shifts, 0)  # type: ignore
     n_edges = torch.tensor(all_n_edges, dtype=torch.int64, device=all_edges.device)  # type: ignore
 
+    if return_csr_info:
+        return all_edges, all_vectors, all_unit_shifts, n_edges, None, False
     return all_edges, all_vectors, all_unit_shifts, n_edges

@@ -5,6 +5,8 @@ from orb_models.common.atoms.abstract_atoms_adapter import AbstractAtomsAdapter
 from orb_models.common.atoms.graph_featurization import EdgeCreationMethod
 from orb_models.common.models.nn_util import ChargeSpinConditioner
 from orb_models.common.torch_utils import to_numpy
+from orb_models.forcefield.forcefield_adapter import ForcefieldAtomsAdapter
+from orb_models.forcefield.inference._md_fast_state import PeriodicMDFastState
 from orb_models.forcefield.inference.d3_model import D3SumModel
 from orb_models.forcefield.models.conservative_regressor import ConservativeForcefieldRegressor
 from orb_models.forcefield.models.direct_regressor import DirectForcefieldRegressor
@@ -23,6 +25,7 @@ class ORBCalculator(Calculator):
         half_supercell: bool | None = None,
         device: torch.device | str | None = None,
         directory: str = ".",
+        verlet_skin: float = 0.8,
     ):
         """Initializes the calculator.
 
@@ -52,11 +55,14 @@ class ORBCalculator(Calculator):
         self.max_num_neighbors = max_num_neighbors
         self.edge_method = edge_method
         self.half_supercell = half_supercell
+        self.verlet_skin = float(verlet_skin)
+        self._md_fast_state: PeriodicMDFastState | None = None
 
-        conditioner = (
-            model.xc_model.model.conditioner
-            if isinstance(model, D3SumModel)
-            else model.model.conditioner  # type: ignore
+        gns_model = model.xc_model.model if isinstance(model, D3SumModel) else model.model  # type: ignore
+        conditioner = gns_model.conditioner
+        self._omit_one_hot = bool(
+            getattr(gns_model, "use_embedding", False)
+            and not getattr(gns_model, "expects_atom_type_embedding", False)
         )
         self.expects_charge_and_spin = (conditioner is not None) and isinstance(
             conditioner, ChargeSpinConditioner
@@ -104,19 +110,102 @@ class ORBCalculator(Calculator):
         ):
             raise ValueError("atoms.info must contain both 'charge' and 'spin'")
 
-        batch = self.adapter.from_ase_atoms(
-            atoms=atoms,
-            max_num_neighbors=self.max_num_neighbors,
-            edge_method=self.edge_method,
-            half_supercell=self.half_supercell,
-            device=self.device,  # type: ignore
-        )
-        target_device = torch.device(self.device)
-        if batch.positions.device != target_device:
-            batch = batch.to(target_device)  # type: ignore
         need_stress = (properties is None) or ("stress" in properties)
         extra_props = getattr(self.model, "extra_properties", ())
         need_extra = (properties is None) or any(p in properties for p in extra_props)
+        target_device = torch.device(self.device)
+
+        # Persistent Verlet-skin + precomputed static topology fast path for periodic MD
+        if (
+            target_device.type == "cuda"
+            and isinstance(self.model, ConservativeForcefieldRegressor)
+            and not self.model.training
+            and isinstance(self.adapter, ForcefieldAtomsAdapter)
+            and torch.get_default_dtype() == torch.float32
+            and bool(atoms._pbc.all())
+            and not atoms.constraints
+            and self.edge_method in (None, "knn_alchemi")
+            and self.half_supercell is None
+        ):
+            eff_max_nn = (
+                self.max_num_neighbors
+                if self.max_num_neighbors is not None
+                else int(self.adapter.max_num_neighbors)  # type: ignore[arg-type]
+            )
+            state = self._md_fast_state
+            if state is None or not state.matches(
+                atoms,
+                max_num_neighbors=eff_max_nn,
+                edge_method=self.edge_method,
+                half_supercell=self.half_supercell,
+            ):
+                info = atoms.info
+                if (
+                    "node_features" not in info
+                    and "edge_features" not in info
+                    and "graph_features" not in info
+                    and "node_targets" not in info
+                    and "edge_targets" not in info
+                    and "graph_targets" not in info
+                    and atoms.arrays.get("tags") is None
+                ):
+                    has_cs = "charge" in info or "spin" in info
+                    chg = float(info["charge"]) if has_cs else 0.0
+                    spn = float(info["spin"]) if has_cs else 1.0
+                    state = PeriodicMDFastState(
+                        self.model,
+                        atomic_numbers_np=atoms.numbers,
+                        radius=float(self.adapter.radius),  # type: ignore[arg-type]
+                        max_num_neighbors=eff_max_nn,
+                        device=target_device,
+                        charge=chg,
+                        spin=spn,
+                        has_charge_spin=has_cs,
+                        verlet_skin=self.verlet_skin,
+                    )
+                    self._md_fast_state = state
+                else:
+                    state = None
+
+            if state is not None:
+                out = state.evaluate(
+                    atoms.positions,
+                    atoms.cell.array,
+                    compute_forces=True,
+                    compute_stress=need_stress,
+                    compute_extra_properties=need_extra,
+                )
+                self._update_results(out)
+                return
+
+        if self._omit_one_hot and hasattr(self.adapter, "from_ase_atoms"):
+            try:
+                batch = self.adapter.from_ase_atoms(  # type: ignore[call-arg]
+                    atoms=atoms,
+                    max_num_neighbors=self.max_num_neighbors,
+                    edge_method=self.edge_method,
+                    half_supercell=self.half_supercell,
+                    device=self.device,  # type: ignore
+                    omit_one_hot=True,
+                )
+            except TypeError:
+                batch = self.adapter.from_ase_atoms(
+                    atoms=atoms,
+                    max_num_neighbors=self.max_num_neighbors,
+                    edge_method=self.edge_method,
+                    half_supercell=self.half_supercell,
+                    device=self.device,  # type: ignore
+                )
+        else:
+            batch = self.adapter.from_ase_atoms(
+                atoms=atoms,
+                max_num_neighbors=self.max_num_neighbors,
+                edge_method=self.edge_method,
+                half_supercell=self.half_supercell,
+                device=self.device,  # type: ignore
+            )
+        if batch.positions.device != target_device:
+            batch = batch.to(target_device)  # type: ignore
         if isinstance(self.model, ConservativeForcefieldRegressor):
             out = self.model.predict(
                 batch,
